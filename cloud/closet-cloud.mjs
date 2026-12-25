@@ -226,8 +226,19 @@ async function main() {
       archived: Boolean(meta.archived),
       wearCount: Number(meta.wearCount || 0),
     };
-    const res = await callApi('item.upsert', { item, ...extra });
-    console.log(JSON.stringify({ ok: true, item: res.item }, null, 2));
+    await callApi('item.upsert', { item, ...extra });
+    const after = await callApi('bootstrap');
+    const stored = (after.items || []).find((g) => g.id === item.id);
+    if (!stored) {
+      throw new Error(`Item ${item.id} was not found in Sheet after upload`);
+    }
+    if (extra.thumbBase64 && !stored.thumbFileId) {
+      throw new Error(`Item ${item.id} is missing thumbFileId after upload`);
+    }
+    if (extra.fullBase64 && !stored.fullFileId) {
+      throw new Error(`Item ${item.id} is missing fullFileId after upload`);
+    }
+    console.log(JSON.stringify({ ok: true, verified: true, item: stored }, null, 2));
     return;
   }
 

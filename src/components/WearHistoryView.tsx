@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import { sortWearLogs, wearLogDay } from '../lib/closetStore.ts';
 import { daysSinceLabel, formatShortDate, isUnwornSixMonths } from '../lib/sorting.ts';
 import type { Garment, WearLogEntry } from '../types/closet.ts';
 
@@ -41,13 +42,7 @@ export function WearHistoryView({
     [garments],
   );
 
-  const sortedLogs = useMemo(
-    () =>
-      [...wearLogs].sort((a, b) =>
-        (b.wornAt ?? '').localeCompare(a.wornAt ?? ''),
-      ),
-    [wearLogs],
-  );
+  const sortedLogs = useMemo(() => sortWearLogs(wearLogs), [wearLogs]);
 
   return (
     <main className="closet-container gallery-main" aria-label="Wear history">
@@ -187,7 +182,7 @@ export function WearHistoryView({
                     </span>
                   </span>
                   <span className="history-meta tabular">
-                    {formatShortDate(log.wornAt)}
+                    {formatShortDate(wearLogDay(log) || log.wornAt)}
                   </span>
                 </button>
               );

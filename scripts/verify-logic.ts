@@ -11,12 +11,15 @@ import {
   applyPendingOps,
   logOutfitWearState,
   logWearState,
+  sortWearLogs,
   undoOutfitWearState,
   undoWearState,
+  wearLogDay,
 } from '../src/lib/closetStore.ts';
 import { findLikelyDuplicates } from '../src/lib/duplicates.ts';
 import {
   filterGarments,
+  formatShortDate,
   isUnwornSixMonths,
   sortGarments,
 } from '../src/lib/sorting.ts';
@@ -376,4 +379,24 @@ const [day2] = generateLocalStyleOutfits(
 );
 assert.notDeepEqual(day1.itemIds, day2.itemIds);
 
-console.log('ALL CHECKS PASSED (20 assertion groups)');
+// 21. Wear history uses local wornOn day (never UTC wornAt) for display and ordering
+const yestLog = {
+  id: 'y1',
+  itemId: 's',
+  wornAt: '2026-12-25T04:00:00.000Z',
+  wornOn: '2026-12-24',
+};
+const todayLog = {
+  id: 't1',
+  itemId: 's',
+  wornAt: '2026-12-25T02:00:00.000Z',
+  wornOn: '2026-12-25',
+};
+assert.equal(formatShortDate(wearLogDay(yestLog)), 'Dec 24, 2026');
+assert.deepEqual(
+  sortWearLogs([yestLog, todayLog]).map((l) => l.id),
+  ['t1', 'y1'],
+  'Newer local day must sort ahead of backdated yesterday log even with later UTC wornAt',
+);
+
+console.log('ALL CHECKS PASSED (21 assertion groups)');

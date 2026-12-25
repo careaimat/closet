@@ -2165,18 +2165,14 @@ body.modal-open {
     -webkit-backdrop-filter: blur(10px);
   }
 
+  /* Phone actions sit at the bottom (Today & Item Card), so keep toasts clear at the top */
   .toast-region {
     left: 16px;
     right: 16px;
-    bottom: calc(18px + var(--safe-bottom));
-    display: flex;
-    justify-content: center;
-  }
-
-  /* The item card keeps its actions at the bottom, so its toast goes to the top */
-  body.modal-open .toast-region {
     top: calc(12px + var(--safe-top));
     bottom: auto;
+    display: flex;
+    justify-content: center;
   }
 
   .toast-bar {

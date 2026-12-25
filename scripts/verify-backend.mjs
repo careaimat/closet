@@ -237,4 +237,107 @@ for (const size of ['10-12', '032', '=1+1', '+1', "'s"]) {
   }
 }
 
+// Reorder preserves text/formulas; mock coerces leading '+' even in '@' cells
+{
+  const be = makeBackend(CODE);
+  be.cli('item.upsert', {
+    item: { id: 'r1', name: 'A', category: 'Tops', size: '10-12', notes: '=1+1' },
+  });
+  be.cli('item.upsert', {
+    item: { id: 'r2', name: 'B', category: 'Tops', size: '032', notes: '+1' },
+  });
+  be.cli('item.upsert', {
+    item: { id: 'r3', name: 'C', category: 'Tops', notes: "'s" },
+  });
+  be.cli('item.reorder', {
+    orders: [
+      { id: 'r1', manualOrder: 2 },
+      { id: 'r2', manualOrder: 0 },
+      { id: 'r3', manualOrder: 1 },
+    ],
+  });
+  const byId = new Map(items(be).map((g) => [g.id, g]));
+  assert.equal(byId.get('r1').size, '10-12');
+  assert.equal(byId.get('r1').notes, '=1+1');
+  assert.equal(byId.get('r2').size, '032');
+  assert.equal(byId.get('r2').notes, '+1');
+  assert.equal(byId.get('r3').notes, "'s");
+  // Ensure the simulation itself catches raw '+' writes in '@' cells
+  be.sheets.Items.getRange(2, 8, 1, 1).setNumberFormat('@').setValue('+1');
+  assert.equal(be.sheets.Items.getRange(2, 8, 1, 1).getValue(), '#FORMULA(+1)');
+}
+
+// style.create excludes soft-deleted items even if archived is false
+{
+  let seenPrompt = '';
+  const reply = { candidates: [{ content: { parts: [{ text: '[]' }] } }] };
+  const be = makeBackend(CODE, {
+    AI_API_KEY: 'secret',
+    __ai: (_u, o) => {
+      seenPrompt = o.payload;
+      return { getContentText: () => JSON.stringify(reply) };
+    },
+  });
+  be.cli('item.upsert', { item: { id: 'live-t', name: 'Live Top', category: 'Tops' } });
+  be.cli('item.upsert', {
+    item: { id: 'del-t', name: 'Ghost Top', category: 'Tops', archived: false, deletedAt: '2026-12-20T00:00:00.000Z' },
+  });
+  be.cli('style.create', { id: 'sr-del', prompt: 'everyday' });
+  assert.ok(seenPrompt.includes('Live Top'));
+  assert.ok(!seenPrompt.includes('Ghost Top'), 'Soft-deleted piece must not be sent to AI stylist');
+}
+
+// CLI `add` reads the item back from Sheet and fails if it is missing after upsert
+{
+  const be = makeBackend(CODE);
+  let hideOnBootstrap = false;
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      const parsed = JSON.parse(body);
+      const out = be.raw(parsed);
+      if (hideOnBootstrap && parsed.action === 'bootstrap') out.items = [];
+      res.end(JSON.stringify(out));
+    });
+  });
+  await new Promise((done) => server.listen(0, done));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'closet-add-'));
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  for (const d of ['cloud', 'src']) fs.cpSync(path.join(root, d), path.join(dir, d), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'data'));
+  fs.writeFileSync(
+    path.join(dir, 'data', 'cloud.json'),
+    JSON.stringify({ apiUrl: `http://localhost:${server.address().port}`, apiToken: 'tok' }),
+  );
+  const meta = path.join(dir, 'meta.json');
+  const thumb = path.join(dir, 't.webp');
+  const full = path.join(dir, 'f.webp');
+  fs.writeFileSync(meta, JSON.stringify({ id: 'add-1', name: 'Added Tee', category: 'Tops', subcategory: 'T-Shirts' }));
+  fs.writeFileSync(thumb, 'thumb-bytes');
+  fs.writeFileSync(full, 'full-bytes');
+  const runAdd = () => new Promise((done) => {
+    let out = '', err = '';
+    const p = spawn(process.execPath, [
+      '--experimental-strip-types',
+      path.join(dir, 'cloud/closet-cloud.mjs'),
+      'add', '--meta-file', meta, '--thumb', thumb, '--full', full,
+    ]);
+    p.stdout.on('data', (c) => (out += c));
+    p.stderr.on('data', (c) => (err += c));
+    p.on('close', (code) => done({ code, out, err }));
+  });
+  const okRes = await runAdd();
+  assert.equal(okRes.code, 0, okRes.err);
+  const parsed = JSON.parse(okRes.out);
+  assert.equal(parsed.verified, true);
+  assert.ok(parsed.item.thumbFileId && parsed.item.fullFileId);
+  hideOnBootstrap = true;
+  const badRes = await runAdd();
+  assert.notEqual(badRes.code, 0, 'add must fail when read-back cannot find item');
+  assert.match(badRes.err, /not found in Sheet/);
+  server.close();
+  fs.rmSync(dir, { recursive: true });
+}
+
 console.log('BACKEND CHECKS PASSED (Code.gs against in-memory Sheets and Drive)');

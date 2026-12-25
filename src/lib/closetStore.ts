@@ -116,9 +116,19 @@ export function saveClosetState(state: ClosetState): void {
   }
 }
 
-function logDay(entry: WearLogEntry): string {
+export function wearLogDay(entry: WearLogEntry): string {
   return entry.wornOn || (entry.wornAt ? entry.wornAt.slice(0, 10) : '');
 }
+
+export function sortWearLogs(logs: WearLogEntry[]): WearLogEntry[] {
+  return [...logs].sort(
+    (a, b) =>
+      wearLogDay(b).localeCompare(wearLogDay(a)) ||
+      (b.wornAt ?? '').localeCompare(a.wornAt ?? ''),
+  );
+}
+
+const logDay = wearLogDay;
 
 /** Latest calendar day among logs, or fallback when none remain. */
 function latestWearDay(logs: WearLogEntry[], fallback: string | null): string | null {

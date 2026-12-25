@@ -10,7 +10,7 @@ function coerce(v, fmt) {
   if (typeof v !== 'string') return v;
   // Seen on the real service: formulas run even in text-formatted cells
   if (v[0] === "'") return v.slice(1);
-  if (v[0] === '=' ) return '#FORMULA(' + v + ')';
+  if (v[0] === '=' || v[0] === '+') return '#FORMULA(' + v + ')';
   if (fmt === '@') return v;
   if (/^-?\d+(\.\d+)?$/.test(v)) return Number(v);
   const m = v.match(/^(\d{1,2})[-/](\d{1,2})$/);

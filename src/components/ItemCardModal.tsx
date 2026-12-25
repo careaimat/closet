@@ -92,9 +92,11 @@ export function ItemCardModal({
   // Reset only when a different garment is shown. A background sync hands us new objects for
   // the same garment, and must not close the form or discard what is being typed.
   useEffect(() => {
+    const fresh = draftFrom(garment);
+    originalRef.current = fresh;
     setEditing(false);
     setJustLogged(false);
-    setDraft(draftFrom(garment));
+    setDraft(fresh);
   }, [garment.id]);
 
   useEffect(() => {

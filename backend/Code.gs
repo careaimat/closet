@@ -586,6 +586,13 @@ function handleItemUpsert_(body) {
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
   try {
+    return upsertItemLocked_(body);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function upsertItemLocked_(body) {
     const item = body.item || {};
     const now = new Date().toISOString();
     const id = String(item.id || Utilities.getUuid());
@@ -694,21 +701,24 @@ function handleItemUpsert_(body) {
     writeRows_(sheet, headers, found ? found.rowIndex : sheet.getLastRow() + 1, [rowValues]);
 
     return { ok: true, item: rowToGarment_(rowObj) };
-  } finally {
-    lock.releaseLock();
-  }
 }
 
 function handleItemUpdate_(body) {
-  const itemId = String(body.itemId || '');
-  const patch = body.patch || {};
-  if (!itemId) return { ok: false, error: 'Missing itemId' };
-  const found = findRowById_(getSheet_('Items'), SHEET_SCHEMAS.Items, itemId);
-  if (!found) return { ok: true, skipped: true }; // deleted elsewhere: do not resurrect
-  const existing = rowObject_(SHEET_SCHEMAS.Items, found.values);
-  if (existing.deleted_at) return { ok: true, skipped: true }; // soft-deleted
-  const merged = Object.assign({}, patch, { id: itemId });
-  return handleItemUpsert_({ item: merged });
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const itemId = String(body.itemId || '');
+    const patch = body.patch || {};
+    if (!itemId) return { ok: false, error: 'Missing itemId' };
+    const found = findRowById_(getSheet_('Items'), SHEET_SCHEMAS.Items, itemId);
+    if (!found) return { ok: true, skipped: true }; // deleted elsewhere: do not resurrect
+    const existing = rowObject_(SHEET_SCHEMAS.Items, found.values);
+    if (existing.deleted_at) return { ok: true, skipped: true }; // soft-deleted
+    const merged = Object.assign({}, patch, { id: itemId });
+    return upsertItemLocked_({ item: merged });
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function handleItemReorder_(body) {
@@ -741,7 +751,7 @@ function handleItemReorder_(body) {
         changed = true;
       }
     }
-    if (changed) range.setValues(values);
+    if (changed) writeRows_(sheet, headers, 2, values);
     return { ok: true };
   } finally {
     lock.releaseLock();
@@ -1084,8 +1094,9 @@ function handleStyleCreate_(body) {
       const provider = String(props.getProperty('AI_PROVIDER') || 'gemini').toLowerCase();
       const modelOverride = String(props.getProperty('AI_MODEL') || '').trim();
       const activeItems = readTable_('Items')
+        .filter(function (r) { return !r.deleted_at; })
         .map(rowToGarment_)
-        .filter(function (g) { return !g.archived; });
+        .filter(function (g) { return !g.archived && !g.deletedAt; });
       const categoryById = {};
       activeItems.forEach(function (g) { categoryById[g.id] = g.category; });
       const aiOutfits = callOptionalAiStylist_(
