@@ -1,0 +1,20 @@
+# Dependencies & build
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Local secrets & private cloud config (never commit)
+data/cloud.json
+data/*.secret.json
+.env
+.env.*
+!.env.example
+
+# Temporary garment ingestion staging
+assets/staging/
+__pycache__/
+*.pyc
+
+# OS artifacts
+.DS_Store
+Thumbs.db

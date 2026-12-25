@@ -1,0 +1,916 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CategoryTabs } from './components/CategoryTabs.tsx';
+import { ConnectCloudModal } from './components/ConnectCloudModal.tsx';
+import { FilterBar } from './components/FilterBar.tsx';
+import { GarmentGrid } from './components/GarmentGrid.tsx';
+import { Header } from './components/Header.tsx';
+import { ItemCardModal } from './components/ItemCardModal.tsx';
+import { OutfitStudioView } from './components/OutfitStudioView.tsx';
+import { StyleMeView } from './components/StyleMeView.tsx';
+import { Toast } from './components/Toast.tsx';
+import { WearHistoryView } from './components/WearHistoryView.tsx';
+import { exportClosetBackupZip } from './lib/backupExport.ts';
+import {
+  authenticateTelegram,
+  clearApiUrlHint,
+  clearPendingOps,
+  consumeApiUrlFromQuery,
+  createStyleRequestCloud,
+  enqueuePendingOp,
+  fetchBootstrap,
+  fetchHighResImage,
+  fetchStyleRequestsCloud,
+  flushPendingOps,
+  hydrateThumbnails,
+  loadCloudConfig,
+  loadPendingOps,
+  saveCloudConfig,
+  savePendingOps,
+  unlockWithPassphrase,
+} from './lib/cloudSync.ts';
+import {
+  clearOutfitTrayState,
+  deleteOutfitState,
+  loadClosetState,
+  logOutfitWearState,
+  logWearState,
+  makeId,
+  reorderInSection,
+  resetManualOrderState,
+  restoreDemoState,
+  saveClosetState,
+  toggleArchiveState,
+  toggleOutfitTrayState,
+  undoOutfitWearState,
+  undoWearState,
+  updateGarmentState,
+  upsertOutfitState,
+  upsertStyleRequestState,
+  wipeDemoState,
+} from './lib/closetStore.ts';
+import { clearImageCache } from './lib/imageCache.ts';
+import {
+  filterGarments,
+  groupBySubcategory,
+  isUnwornSixMonths,
+  sortGarments,
+  type GarmentSection,
+} from './lib/sorting.ts';
+import { autoArrangeCanvas, generateLocalStyleOutfits } from './lib/styleEngine.ts';
+import {
+  getTelegramInitData,
+  initTelegram,
+  isTelegramContext,
+  triggerHaptic,
+} from './lib/telegram.ts';
+import {
+  TABS,
+  type ClosetFilters,
+  type ClosetState,
+  type CloudConfig,
+  type Garment,
+  type Outfit,
+  type PendingOperation,
+  type StyleOutfitSuggestion,
+  type StyleRequest,
+  type SyncStatus,
+  type TabId,
+  type ToastAction,
+  type ViewLayout,
+  type WeatherSnapshot,
+  type WorkspaceView,
+} from './types/closet.ts';
+
+const EMPTY_FILTERS: ClosetFilters = {
+  tab: 'Everything',
+  query: '',
+  color: '',
+  brand: '',
+  season: '',
+  occasion: '',
+  unwornSixMonths: false,
+  showArchived: false,
+};
+
+export function App() {
+  const [state, setState] = useState<ClosetState>(() => loadClosetState());
+  const [activeView, setActiveView] = useState<WorkspaceView>('archive');
+  const [filters, setFilters] = useState<ClosetFilters>(EMPTY_FILTERS);
+  const [layout, setLayout] = useState<ViewLayout>('continuous');
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastAction | null>(null);
+  const [exportLabel, setExportLabel] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const [apiQueryMeta] = useState<{ hint: string | null; fromQuery: boolean }>(() =>
+    consumeApiUrlFromQuery(),
+  );
+  const apiUrlHint = apiQueryMeta.hint;
+  const [cloudConfig, setCloudConfig] = useState<CloudConfig | null>(() => loadCloudConfig());
+  const [cloudModalOpen, setCloudModalOpen] = useState<boolean>(
+    () => apiQueryMeta.fromQuery && !loadCloudConfig() && !isTelegramContext(),
+  );
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>(() =>
+    loadCloudConfig() ? 'syncing' : 'local',
+  );
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [pendingOps, setPendingOps] = useState<PendingOperation[]>(() => loadPendingOps());
+  const [highResUrls, setHighResUrls] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    initTelegram();
+  }, []);
+
+  useEffect(() => {
+    saveClosetState(state);
+  }, [state]);
+
+  const showToast = useCallback((next: Omit<ToastAction, 'id'>) => {
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    setToast({ id: makeId(), ...next });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 5200);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  const syncWithCloud = useCallback(async (cfg: CloudConfig) => {
+    setSyncStatus('syncing');
+    setSyncError(null);
+    try {
+      const flushed = await flushPendingOps(cfg);
+      setPendingOps(flushed.remaining);
+      if (flushed.unauthorized) {
+        setSyncStatus('error');
+        setSyncError('Session expired. Unlock again to resume syncing.');
+        return;
+      }
+
+      const data = await fetchBootstrap(cfg);
+      setState((prev) => ({
+        ...prev,
+        garments: data.items,
+        outfits: data.outfits,
+        wearLogs: data.wearLogs,
+        styleRequests: data.styleRequests,
+        lastSyncedAt: data.serverTime,
+      }));
+      setSyncStatus(flushed.remaining.length > 0 ? 'offline' : 'synced');
+
+      await hydrateThumbnails(cfg, data.items, (thumbUpdates) => {
+        setState((prev) => ({
+          ...prev,
+          garments: prev.garments.map((g) =>
+            thumbUpdates[g.id] ? { ...g, thumbUrl: thumbUpdates[g.id] } : g,
+          ),
+        }));
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Sync failed';
+      const isAuthErr = (err as Error & { code?: string })?.code === 'UNAUTHORIZED';
+      setSyncError(message);
+      setSyncStatus(isAuthErr || navigator.onLine ? 'error' : 'offline');
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const initCloud = async () => {
+      const existing = loadCloudConfig();
+      const tgInitData = getTelegramInitData();
+
+      if (existing?.sessionToken) {
+        await syncWithCloud(existing);
+        return;
+      }
+
+      if (tgInitData && apiUrlHint) {
+        setSyncStatus('syncing');
+        try {
+          const authed = await authenticateTelegram(apiUrlHint, tgInitData);
+          if (cancelled) return;
+          setCloudConfig(authed);
+          await syncWithCloud(authed);
+        } catch (err) {
+          if (cancelled) return;
+          setSyncStatus('error');
+          setSyncError(err instanceof Error ? err.message : 'Telegram sign-in failed');
+        }
+      }
+    };
+    void initCloud();
+    return () => {
+      cancelled = true;
+    };
+  }, [apiUrlHint, syncWithCloud]);
+
+  useEffect(() => {
+    if (!cloudConfig) return;
+    const onOnline = () => {
+      void syncWithCloud(cloudConfig);
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [cloudConfig, syncWithCloud]);
+
+  useEffect(() => {
+    if (!selectedId || !cloudConfig) return;
+    const garment = state.garments.find((g) => g.id === selectedId);
+    if (!garment?.fullFileId || highResUrls[selectedId]) return;
+    let cancelled = false;
+    void fetchHighResImage(cloudConfig, garment.fullFileId).then((url) => {
+      if (!cancelled && url) {
+        setHighResUrls((prev) => ({ ...prev, [selectedId]: url }));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedId, cloudConfig, state.garments, highResUrls]);
+
+  const queueCloudOp = useCallback(
+    (op: PendingOperation) => {
+      if (!cloudConfig) return;
+      setPendingOps((prev) => {
+        const next = enqueuePendingOp(prev, op);
+        savePendingOps(next);
+        return next;
+      });
+      void flushPendingOps(cloudConfig).then((res) => {
+        setPendingOps(res.remaining);
+        if (res.unauthorized) {
+          setSyncStatus('error');
+          setSyncError('Session expired. Unlock again to resume syncing.');
+        } else if (res.remaining.length === 0) {
+          setSyncStatus('synced');
+          setSyncError(null);
+        } else {
+          setSyncStatus(navigator.onLine ? 'error' : 'offline');
+        }
+      });
+    },
+    [cloudConfig],
+  );
+
+  const activePool = useMemo(
+    () => state.garments.filter((g) => !g.archived),
+    [state.garments],
+  );
+  const archivedCount = useMemo(
+    () => state.garments.filter((g) => g.archived).length,
+    [state.garments],
+  );
+  const unwornCount = useMemo(
+    () => activePool.filter((g) => isUnwornSixMonths(g)).length,
+    [activePool],
+  );
+
+  const tabCounts = useMemo(() => {
+    const source = filters.showArchived
+      ? state.garments.filter((g) => g.archived)
+      : activePool;
+    const out = {} as Record<TabId, number>;
+    for (const tab of TABS) {
+      out[tab] =
+        tab === 'Everything'
+          ? source.length
+          : source.filter((g) => g.category === tab).length;
+    }
+    return out;
+  }, [state.garments, activePool, filters.showArchived]);
+
+  const colors = useMemo(
+    () => [...new Set(state.garments.map((g) => g.color).filter(Boolean))].sort(),
+    [state.garments],
+  );
+  const brands = useMemo(
+    () => [...new Set(state.garments.map((g) => g.brand).filter(Boolean))].sort(),
+    [state.garments],
+  );
+
+  const activeFilterCount = useMemo(() => {
+    let n = 0;
+    if (filters.color) n++;
+    if (filters.brand) n++;
+    if (filters.season) n++;
+    if (filters.occasion) n++;
+    if (filters.unwornSixMonths) n++;
+    if (filters.showArchived) n++;
+    return n;
+  }, [filters]);
+
+  const filteredItems = useMemo(
+    () => sortGarments(filterGarments(state.garments, filters), 'luminance'),
+    [state.garments, filters],
+  );
+
+  const showSectionHeaders = filters.tab !== 'Everything' || layout === 'sectioned';
+
+  const sections: GarmentSection[] = useMemo(() => {
+    if (!showSectionHeaders) {
+      return [{ key: 'all', title: 'Everything', items: filteredItems }];
+    }
+    return groupBySubcategory(
+      filteredItems,
+      filters.tab === 'Everything' ? undefined : filters.tab,
+    );
+  }, [filteredItems, showSectionHeaders, filters.tab]);
+
+  const flatVisible = useMemo(() => sections.flatMap((s) => s.items), [sections]);
+
+  const selectedGarment = useMemo(() => {
+    if (!selectedId) return null;
+    return state.garments.find((g) => g.id === selectedId) ?? null;
+  }, [selectedId, state.garments]);
+
+  const selectedIndex = useMemo(() => {
+    if (!selectedId) return -1;
+    return flatVisible.findIndex((g) => g.id === selectedId);
+  }, [flatVisible, selectedId]);
+
+  const hasManualOrder = useMemo(
+    () => state.garments.some((g) => typeof g.manualOrder === 'number'),
+    [state.garments],
+  );
+  const hasDemoItems = useMemo(
+    () => state.garments.some((g) => g.isDemo),
+    [state.garments],
+  );
+
+  const handleUpdateFilters = useCallback((patch: Partial<ClosetFilters>) => {
+    setFilters((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleClearFilters = useCallback(() => {
+    setFilters((prev) => ({ ...EMPTY_FILTERS, tab: prev.tab }));
+  }, []);
+
+  const handleWoreToday = useCallback(
+    (item: Garment) => {
+      triggerHaptic('light');
+      const wornAt = new Date().toISOString();
+      setState((prev) => {
+        const res = logWearState(prev, item.id, wornAt);
+        if (!res) return prev;
+        queueCloudOp({
+          id: makeId(),
+          type: 'wear.log',
+          payload: { logId: res.logEntry.id, itemId: item.id, wornAt },
+          createdAt: wornAt,
+        });
+        showToast({
+          message: `Logged wear for ${item.name}`,
+          undoLabel: 'Undo',
+          onUndo: () => {
+            setState((current) =>
+              undoWearState(current, item.id, res.logEntry.id, res.previous),
+            );
+            queueCloudOp({
+              id: makeId(),
+              type: 'wear.undo',
+              payload: {
+                logId: res.logEntry.id,
+                itemId: item.id,
+                previousWearCount: res.previous.wearCount,
+                previousLastWorn: res.previous.lastWorn,
+              },
+              createdAt: new Date().toISOString(),
+            });
+          },
+        });
+        return res.nextState;
+      });
+    },
+    [queueCloudOp, showToast],
+  );
+
+  const handleToggleOutfitTray = useCallback(
+    (item: Garment) => {
+      triggerHaptic('light');
+      const alreadyIn = state.outfitTrayIds.includes(item.id);
+      setState((prev) => toggleOutfitTrayState(prev, item.id));
+      showToast({
+        message: alreadyIn
+          ? `Removed ${item.name} from look`
+          : `Staged ${item.name} for an outfit`,
+      });
+    },
+    [state.outfitTrayIds, showToast],
+  );
+
+  const handleToggleArchive = useCallback(
+    (item: Garment) => {
+      triggerHaptic('medium');
+      setState((prev) => {
+        const res = toggleArchiveState(prev, item.id);
+        if (!res) return prev;
+        const nowArchived = !res.prevArchived;
+        queueCloudOp({
+          id: makeId(),
+          type: 'item.update',
+          payload: { itemId: item.id, patch: { archived: nowArchived } },
+          createdAt: new Date().toISOString(),
+        });
+        showToast({
+          message: nowArchived
+            ? `Archived ${item.name}`
+            : `Restored ${item.name} to closet`,
+          undoLabel: 'Undo',
+          onUndo: () => {
+            setState((current) =>
+              updateGarmentState(current, item.id, { archived: res.prevArchived }),
+            );
+            queueCloudOp({
+              id: makeId(),
+              type: 'item.update',
+              payload: { itemId: item.id, patch: { archived: res.prevArchived } },
+              createdAt: new Date().toISOString(),
+            });
+          },
+        });
+        return res.nextState;
+      });
+      if (!item.archived && !filters.showArchived) setSelectedId(null);
+      else if (item.archived && filters.showArchived) setSelectedId(null);
+    },
+    [filters.showArchived, queueCloudOp, showToast],
+  );
+
+  const handleSaveEdit = useCallback(
+    (itemId: string, patch: Partial<Omit<Garment, 'id' | 'slug' | 'createdAt'>>) => {
+      setState((prev) => updateGarmentState(prev, itemId, patch));
+      queueCloudOp({
+        id: makeId(),
+        type: 'item.update',
+        payload: { itemId, patch },
+        createdAt: new Date().toISOString(),
+      });
+      showToast({ message: 'Saved changes' });
+    },
+    [queueCloudOp, showToast],
+  );
+
+  const handleReorder = useCallback(
+    (itemId: string, direction: -1 | 1) => {
+      const ids = flatVisible.map((g) => g.id);
+      setState((prev) => {
+        const next = reorderInSection(prev, ids, itemId, direction);
+        const orders = ids.map((id) => {
+          const found = next.garments.find((g) => g.id === id);
+          return {
+            id,
+            manualOrder: typeof found?.manualOrder === 'number' ? found.manualOrder : null,
+          };
+        });
+        queueCloudOp({
+          id: makeId(),
+          type: 'item.reorder',
+          payload: { orders },
+          createdAt: new Date().toISOString(),
+        });
+        return next;
+      });
+    },
+    [flatVisible, queueCloudOp],
+  );
+
+  const handleResetOrder = useCallback(() => {
+    setState((prev) => {
+      const next = resetManualOrderState(prev);
+      queueCloudOp({
+        id: makeId(),
+        type: 'item.reorder',
+        payload: { orders: next.garments.map((g) => ({ id: g.id, manualOrder: null })) },
+        createdAt: new Date().toISOString(),
+      });
+      return next;
+    });
+    showToast({ message: 'Sorted automatically light to dark' });
+  }, [queueCloudOp, showToast]);
+
+  const handleSaveOutfit = useCallback(
+    (outfit: Outfit) => {
+      setState((prev) => upsertOutfitState(prev, outfit));
+      queueCloudOp({
+        id: makeId(),
+        type: 'outfit.upsert',
+        payload: { outfit },
+        createdAt: new Date().toISOString(),
+      });
+      showToast({ message: `Saved look “${outfit.name}”` });
+    },
+    [queueCloudOp, showToast],
+  );
+
+  const handleDeleteOutfit = useCallback(
+    (outfitId: string) => {
+      const deleted = state.outfits.find((o) => o.id === outfitId);
+      setState((prev) => deleteOutfitState(prev, outfitId));
+      queueCloudOp({
+        id: makeId(),
+        type: 'outfit.delete',
+        payload: { outfitId },
+        createdAt: new Date().toISOString(),
+      });
+      if (deleted) {
+        showToast({
+          message: `Removed “${deleted.name}”`,
+          undoLabel: 'Undo',
+          onUndo: () => {
+            setState((current) => upsertOutfitState(current, deleted));
+            queueCloudOp({
+              id: makeId(),
+              type: 'outfit.upsert',
+              payload: { outfit: deleted },
+              createdAt: new Date().toISOString(),
+            });
+          },
+        });
+      }
+    },
+    [state.outfits, queueCloudOp, showToast],
+  );
+
+  const handleWearOutfit = useCallback(
+    (outfit: Outfit) => {
+      triggerHaptic('medium');
+      const wornAt = new Date().toISOString();
+      setState((prev) => {
+        const res = logOutfitWearState(prev, outfit.id, wornAt);
+        if (!res) return prev;
+        queueCloudOp({
+          id: makeId(),
+          type: 'outfit.wear',
+          payload: {
+            outfitId: outfit.id,
+            wornAt,
+            entries: res.undo.entries.map((e) => ({ logId: e.logId, itemId: e.itemId })),
+          },
+          createdAt: wornAt,
+        });
+        showToast({
+          message: `Logged look “${outfit.name}” (${res.undo.entries.length} pieces)`,
+          undoLabel: 'Undo',
+          onUndo: () => {
+            setState((current) => undoOutfitWearState(current, res.undo));
+            queueCloudOp({
+              id: makeId(),
+              type: 'outfit.wearUndo',
+              payload: res.undo,
+              createdAt: new Date().toISOString(),
+            });
+          },
+        });
+        return res.nextState;
+      });
+    },
+    [queueCloudOp, showToast],
+  );
+
+  const handleStyleSubmit = useCallback(
+    async (
+      prompt: string,
+      weather: WeatherSnapshot | null,
+      forceLocal = false,
+      skipAi = false,
+    ) => {
+      if (cloudConfig && !forceLocal) {
+        try {
+          const req = await createStyleRequestCloud(cloudConfig, prompt, weather, skipAi);
+          setState((prev) => upsertStyleRequestState(prev, req));
+          showToast({
+            message:
+              req.status === 'done'
+                ? 'Styled 3 looks from your closet'
+                : 'Queued request for Antigravity',
+          });
+          return;
+        } catch (err) {
+          showToast({
+            message:
+              err instanceof Error
+                ? `${err.message} — generated local preview`
+                : 'Generated local preview',
+          });
+        }
+      }
+
+      const outfits = generateLocalStyleOutfits(prompt, weather, state.garments);
+      const now = new Date().toISOString();
+      const localReq: StyleRequest = {
+        id: makeId(),
+        prompt,
+        weather,
+        status: 'done',
+        outfits,
+        createdAt: now,
+        answeredAt: now,
+      };
+      setState((prev) => upsertStyleRequestState(prev, localReq));
+      showToast({ message: `Styled ${outfits.length} looks from your closet` });
+    },
+    [cloudConfig, state.garments, showToast],
+  );
+
+  const handleRefreshStyleQueue = useCallback(async () => {
+    if (!cloudConfig) return;
+    try {
+      const requests = await fetchStyleRequestsCloud(cloudConfig);
+      setState((prev) => ({ ...prev, styleRequests: requests }));
+    } catch {
+      // Quiet retry on next poll
+    }
+  }, [cloudConfig]);
+
+  const handleSaveSuggestion = useCallback(
+    (suggestion: StyleOutfitSuggestion) => {
+      const now = new Date().toISOString();
+      const items = suggestion.itemIds
+        .map((id) => state.garments.find((g) => g.id === id))
+        .filter((g): g is Garment => Boolean(g && !g.archived));
+      const outfit: Outfit = {
+        id: makeId(),
+        name: suggestion.title,
+        notes: suggestion.reason,
+        itemIds: items.map((g) => g.id),
+        canvas: autoArrangeCanvas(items),
+        wearCount: 0,
+        lastWorn: null,
+        isDemo: false,
+        createdAt: now,
+        updatedAt: now,
+      };
+      handleSaveOutfit(outfit);
+      setActiveView('outfits');
+    },
+    [state.garments, handleSaveOutfit],
+  );
+
+  const handleWearSuggestion = useCallback(
+    (suggestion: StyleOutfitSuggestion) => {
+      const now = new Date().toISOString();
+      const items = suggestion.itemIds
+        .map((id) => state.garments.find((g) => g.id === id))
+        .filter((g): g is Garment => Boolean(g && !g.archived));
+      const outfit: Outfit = {
+        id: makeId(),
+        name: suggestion.title,
+        notes: suggestion.reason,
+        itemIds: items.map((g) => g.id),
+        canvas: autoArrangeCanvas(items),
+        wearCount: 0,
+        lastWorn: null,
+        isDemo: false,
+        createdAt: now,
+        updatedAt: now,
+      };
+      setState((prev) => {
+        const withOutfit = upsertOutfitState(prev, outfit);
+        const res = logOutfitWearState(withOutfit, outfit.id, now);
+        if (!res) return withOutfit;
+        queueCloudOp({
+          id: makeId(),
+          type: 'outfit.upsert',
+          payload: { outfit },
+          createdAt: now,
+        });
+        queueCloudOp({
+          id: makeId(),
+          type: 'outfit.wear',
+          payload: {
+            outfitId: outfit.id,
+            wornAt: now,
+            entries: res.undo.entries.map((e) => ({ logId: e.logId, itemId: e.itemId })),
+          },
+          createdAt: now,
+        });
+        showToast({
+          message: `Saved & logged “${outfit.name}”`,
+          undoLabel: 'Undo',
+          onUndo: () => {
+            setState((current) => undoOutfitWearState(current, res.undo));
+          },
+        });
+        return res.nextState;
+      });
+    },
+    [state.garments, queueCloudOp, showToast],
+  );
+
+  const handleExportBackup = useCallback(async () => {
+    setExportLabel('Exporting…');
+    try {
+      const { filename, fileCount } = await exportClosetBackupZip(
+        state,
+        cloudConfig,
+        (msg) => setExportLabel(msg),
+      );
+      showToast({ message: `Exported ${filename} (${fileCount} files)` });
+    } catch (err) {
+      showToast({
+        message: err instanceof Error ? err.message : 'Backup export failed',
+      });
+    } finally {
+      setExportLabel(null);
+    }
+  }, [state, cloudConfig, showToast]);
+
+  const handleWipeDemo = useCallback(() => {
+    triggerHaptic('medium');
+    setSelectedId(null);
+    setState((prev) => wipeDemoState(prev));
+    showToast({
+      message: 'Demo wardrobe cleared',
+      undoLabel: 'Restore',
+      onUndo: () => {
+        setState((current) => restoreDemoState(current));
+      },
+    });
+  }, [showToast]);
+
+  const handleRestoreDemo = useCallback(() => {
+    setState((prev) => restoreDemoState(prev));
+    showToast({ message: 'Restored demo wardrobe & looks' });
+  }, [showToast]);
+
+  const handleConnectCloud = useCallback(
+    async (apiUrl: string, passphrase: string) => {
+      const cfg = await unlockWithPassphrase(apiUrl, passphrase);
+      setCloudConfig(cfg);
+      await syncWithCloud(cfg);
+      setCloudModalOpen(false);
+      showToast({ message: 'Connected to private Google archive' });
+    },
+    [showToast, syncWithCloud],
+  );
+
+  const handleDisconnectCloud = useCallback(() => {
+    saveCloudConfig(null);
+    clearPendingOps();
+    clearApiUrlHint();
+    void clearImageCache();
+    setCloudConfig(null);
+    setPendingOps([]);
+    setHighResUrls({});
+    setSyncStatus('local');
+    setSyncError(null);
+    setCloudModalOpen(false);
+    setState((prev) => (prev.garments.length === 0 ? restoreDemoState(prev) : prev));
+    showToast({ message: 'Disconnected from cloud archive' });
+  }, [showToast]);
+
+  return (
+    <div className="closet-shell">
+      <Header
+        activeView={activeView}
+        onSelectView={setActiveView}
+        visibleCount={filteredItems.length}
+        totalActiveCount={filters.showArchived ? archivedCount : activePool.length}
+        query={filters.query}
+        onQueryChange={(query) => handleUpdateFilters({ query })}
+        filtersOpen={filtersOpen}
+        activeFilterCount={activeFilterCount}
+        onToggleFilters={() => setFiltersOpen((o) => !o)}
+        outfitTrayCount={state.outfitTrayIds.length}
+        hasDemoItems={hasDemoItems}
+        syncStatus={syncStatus}
+        pendingCount={pendingOps.length}
+        exportLabel={exportLabel}
+        onOpenCloud={() => setCloudModalOpen(true)}
+        onExportBackup={() => void handleExportBackup()}
+        onWipeDemo={handleWipeDemo}
+        onRestoreDemo={handleRestoreDemo}
+        searchOpen={searchOpen}
+        onSearchOpenChange={setSearchOpen}
+      />
+
+      {activeView === 'archive' && (
+        <>
+          <CategoryTabs
+            activeTab={filters.tab}
+            counts={tabCounts}
+            onSelectTab={(tab) => handleUpdateFilters({ tab })}
+            layout={layout}
+            onLayoutChange={setLayout}
+            hasManualOrder={hasManualOrder}
+            onResetOrder={handleResetOrder}
+          />
+
+          <FilterBar
+            open={filtersOpen}
+            filters={filters}
+            colors={colors}
+            brands={brands}
+            unwornCount={unwornCount}
+            archivedCount={archivedCount}
+            activeFilterCount={activeFilterCount}
+            onChange={handleUpdateFilters}
+            onClearAll={handleClearFilters}
+          />
+
+          <GarmentGrid
+            sections={sections}
+            showSectionHeaders={showSectionHeaders}
+            onSelect={(item) => setSelectedId(item.id)}
+            totalGarmentsInStore={state.garments.length}
+            hasActiveFilters={activeFilterCount > 0 || Boolean(filters.query)}
+            showArchived={filters.showArchived}
+            onClearFilters={handleClearFilters}
+            onRestoreDemo={handleRestoreDemo}
+          />
+        </>
+      )}
+
+      {activeView === 'outfits' && (
+        <OutfitStudioView
+          garments={state.garments}
+          outfits={state.outfits}
+          outfitTrayIds={state.outfitTrayIds}
+          onClearTray={() => setState((prev) => clearOutfitTrayState(prev))}
+          onSaveOutfit={handleSaveOutfit}
+          onDeleteOutfit={handleDeleteOutfit}
+          onWearOutfit={handleWearOutfit}
+          onInspectGarment={(item) => setSelectedId(item.id)}
+        />
+      )}
+
+      {activeView === 'style' && (
+        <StyleMeView
+          garments={state.garments}
+          requests={state.styleRequests}
+          isCloudConnected={Boolean(cloudConfig)}
+          onSubmitRequest={handleStyleSubmit}
+          onRefreshQueue={handleRefreshStyleQueue}
+          onSaveSuggestion={handleSaveSuggestion}
+          onWearSuggestion={handleWearSuggestion}
+          onInspectGarment={(item) => setSelectedId(item.id)}
+        />
+      )}
+
+      {activeView === 'history' && (
+        <WearHistoryView
+          garments={state.garments}
+          wearLogs={state.wearLogs}
+          onInspectGarment={(item) => setSelectedId(item.id)}
+        />
+      )}
+
+      {selectedGarment && (
+        <ItemCardModal
+          garment={selectedGarment}
+          highResOverrideUrl={highResUrls[selectedGarment.id] ?? null}
+          inOutfitTray={state.outfitTrayIds.includes(selectedGarment.id)}
+          canPrev={selectedIndex > 0}
+          canNext={selectedIndex >= 0 && selectedIndex < flatVisible.length - 1}
+          positionInOrder={selectedIndex >= 0 ? selectedIndex : 0}
+          totalInOrder={flatVisible.length}
+          onPrev={() => {
+            if (selectedIndex > 0) setSelectedId(flatVisible[selectedIndex - 1].id);
+          }}
+          onNext={() => {
+            if (selectedIndex >= 0 && selectedIndex < flatVisible.length - 1) {
+              setSelectedId(flatVisible[selectedIndex + 1].id);
+            }
+          }}
+          onClose={() => setSelectedId(null)}
+          onWoreToday={handleWoreToday}
+          onToggleOutfitTray={handleToggleOutfitTray}
+          onToggleArchive={handleToggleArchive}
+          onSaveEdit={handleSaveEdit}
+          onReorder={handleReorder}
+          onResetOrder={handleResetOrder}
+          hasManualOrder={hasManualOrder}
+        />
+      )}
+
+      {cloudModalOpen && (
+        <ConnectCloudModal
+          config={cloudConfig}
+          initialApiUrlHint={apiUrlHint}
+          syncStatus={syncStatus}
+          syncError={syncError}
+          pendingCount={pendingOps.length}
+          lastSyncedAt={state.lastSyncedAt}
+          isTelegram={isTelegramContext()}
+          onConnect={handleConnectCloud}
+          onSyncNow={async () => {
+            if (cloudConfig) await syncWithCloud(cloudConfig);
+          }}
+          onDisconnect={handleDisconnectCloud}
+          onClose={() => setCloudModalOpen(false)}
+        />
+      )}
+
+      <Toast toast={toast} onDismiss={() => setToast(null)} />
+    </div>
+  );
+}
+export default App;

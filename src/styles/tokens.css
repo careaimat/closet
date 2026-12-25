@@ -1,0 +1,33 @@
+:root {
+  /* Warm museum plaster gallery palette */
+  --bg: #f2f0ec;
+  --bg-elevated: #e9e6df;
+  --bg-subtle: #e3dfd7;
+  --ink: #141312;
+  --ink-secondary: #4e4b46;
+  --ink-muted: #76726c;
+  --hairline: rgba(20, 19, 18, 0.09);
+  --hairline-strong: rgba(20, 19, 18, 0.18);
+  --danger: #8b362b;
+  --danger-bg: rgba(139, 54, 43, 0.08);
+  --toast-bg: #181716;
+  --toast-ink: #faf9f7;
+
+  /* Editorial typography */
+  --font-serif: 'Cormorant Garamond', Georgia, 'Times New Roman', serif;
+  --font-sans: 'DM Sans', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+
+  /* Motion curves */
+  --ease-editorial: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-fast: cubic-bezier(0.2, 0.9, 0.25, 1);
+  --ease-spring: cubic-bezier(0.32, 1.18, 0.4, 1);
+
+  /* Spacing & container */
+  --gutter-desktop: clamp(24px, 3.5vw, 56px);
+  --gutter-mobile: 16px;
+  --max-width: 1480px;
+
+  /* Telegram Mini App safe-area fallbacks */
+  --safe-top: max(env(safe-area-inset-top, 0px), var(--tg-content-safe-area-inset-top, 0px), var(--tg-safe-area-inset-top, 0px));
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--tg-content-safe-area-inset-bottom, 0px), var(--tg-safe-area-inset-bottom, 0px));
+}

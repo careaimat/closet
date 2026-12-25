@@ -1,0 +1,86 @@
+{
+  "chalk-cotton-tee": {
+    "dominantHex": "#EEEEED",
+    "dominantLuminance": 0.8544,
+    "aspectRatio": 1.0532,
+    "width": 673,
+    "height": 639
+  },
+  "bone-wool-overcoat": {
+    "dominantHex": "#D2C9BB",
+    "dominantLuminance": 0.5906,
+    "aspectRatio": 0.8316,
+    "width": 785,
+    "height": 944
+  },
+  "ecru-cashmere-crewneck": {
+    "dominantHex": "#D6CCC0",
+    "dominantLuminance": 0.6129,
+    "aspectRatio": 0.8405,
+    "width": 648,
+    "height": 771
+  },
+  "cream-leather-sneaker": {
+    "dominantHex": "#D5CEC0",
+    "dominantLuminance": 0.6209,
+    "aspectRatio": 0.9929,
+    "width": 976,
+    "height": 983
+  },
+  "stone-linen-trousers": {
+    "dominantHex": "#BCB09F",
+    "dominantLuminance": 0.4425,
+    "aspectRatio": 0.5021,
+    "width": 474,
+    "height": 944
+  },
+  "taupe-flannel-trousers": {
+    "dominantHex": "#8E8178",
+    "dominantLuminance": 0.2281,
+    "aspectRatio": 0.4865,
+    "width": 431,
+    "height": 886
+  },
+  "camel-merino-scarf": {
+    "dominantHex": "#AC835F",
+    "dominantLuminance": 0.2583,
+    "aspectRatio": 0.559,
+    "width": 431,
+    "height": 771
+  },
+  "espresso-merino-scarf": {
+    "dominantHex": "#3E2C23",
+    "dominantLuminance": 0.0295,
+    "aspectRatio": 0.559,
+    "width": 431,
+    "height": 771
+  },
+  "slate-cashmere-crewneck": {
+    "dominantHex": "#32363C",
+    "dominantLuminance": 0.0364,
+    "aspectRatio": 0.8405,
+    "width": 648,
+    "height": 771
+  },
+  "charcoal-wool-overcoat": {
+    "dominantHex": "#28292C",
+    "dominantLuminance": 0.0222,
+    "aspectRatio": 0.8316,
+    "width": 785,
+    "height": 944
+  },
+  "ink-wool-trousers": {
+    "dominantHex": "#1D2434",
+    "dominantLuminance": 0.0177,
+    "aspectRatio": 0.5021,
+    "width": 474,
+    "height": 944
+  },
+  "obsidian-leather-sneaker": {
+    "dominantHex": "#1C1D20",
+    "dominantLuminance": 0.0123,
+    "aspectRatio": 0.9929,
+    "width": 976,
+    "height": 983
+  }
+}
