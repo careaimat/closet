@@ -30,7 +30,7 @@ function parseCalendarDayMs(value: string): number | null {
   return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
 }
 
-function calendarDayDiff(fromStr: string, now: Date = new Date()): number | null {
+export function calendarDayDiff(fromStr: string, now: Date = new Date()): number | null {
   const fromMs = parseCalendarDayMs(fromStr);
   if (fromMs === null) return null;
   const todayMs = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());

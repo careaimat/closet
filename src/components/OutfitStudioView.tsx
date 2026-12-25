@@ -9,7 +9,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { makeId } from '../lib/closetStore.ts';
+import { CANVAS_DRAFT_KEY, makeId } from '../lib/closetStore.ts';
 import { daysSinceLabel } from '../lib/sorting.ts';
 import { autoArrangeCanvas } from '../lib/styleEngine.ts';
 import {
@@ -104,11 +104,9 @@ export function OutfitStudioView({
     [garments],
   );
 
-const DRAFT_STORAGE_KEY = 'pjs-closet-canvas-draft-v1';
-
   const [editing, setEditing] = useState<boolean>(() => {
     try {
-      const saved = sessionStorage.getItem(DRAFT_STORAGE_KEY);
+      const saved = sessionStorage.getItem(CANVAS_DRAFT_KEY);
       return Boolean(saved);
     } catch {
       return false;
@@ -116,7 +114,7 @@ const DRAFT_STORAGE_KEY = 'pjs-closet-canvas-draft-v1';
   });
   const [editingId, setEditingId] = useState<string | null>(() => {
     try {
-      const d = JSON.parse(sessionStorage.getItem(DRAFT_STORAGE_KEY) ?? 'null');
+      const d = JSON.parse(sessionStorage.getItem(CANVAS_DRAFT_KEY) ?? 'null');
       return d?.editingId ?? null;
     } catch {
       return null;
@@ -124,7 +122,7 @@ const DRAFT_STORAGE_KEY = 'pjs-closet-canvas-draft-v1';
   });
   const [name, setName] = useState<string>(() => {
     try {
-      const d = JSON.parse(sessionStorage.getItem(DRAFT_STORAGE_KEY) ?? 'null');
+      const d = JSON.parse(sessionStorage.getItem(CANVAS_DRAFT_KEY) ?? 'null');
       return d?.name ?? '';
     } catch {
       return '';
@@ -132,7 +130,7 @@ const DRAFT_STORAGE_KEY = 'pjs-closet-canvas-draft-v1';
   });
   const [notes, setNotes] = useState<string>(() => {
     try {
-      const d = JSON.parse(sessionStorage.getItem(DRAFT_STORAGE_KEY) ?? 'null');
+      const d = JSON.parse(sessionStorage.getItem(CANVAS_DRAFT_KEY) ?? 'null');
       return d?.notes ?? '';
     } catch {
       return '';
@@ -140,7 +138,7 @@ const DRAFT_STORAGE_KEY = 'pjs-closet-canvas-draft-v1';
   });
   const [canvas, setCanvas] = useState<CanvasItemPlacement[]>(() => {
     try {
-      const d = JSON.parse(sessionStorage.getItem(DRAFT_STORAGE_KEY) ?? 'null');
+      const d = JSON.parse(sessionStorage.getItem(CANVAS_DRAFT_KEY) ?? 'null');
       return Array.isArray(d?.canvas) ? d.canvas : [];
     } catch {
       return [];
@@ -153,11 +151,11 @@ const DRAFT_STORAGE_KEY = 'pjs-closet-canvas-draft-v1';
     try {
       if (editing) {
         sessionStorage.setItem(
-          DRAFT_STORAGE_KEY,
+          CANVAS_DRAFT_KEY,
           JSON.stringify({ editingId, name, notes, canvas }),
         );
       } else {
-        sessionStorage.removeItem(DRAFT_STORAGE_KEY);
+        sessionStorage.removeItem(CANVAS_DRAFT_KEY);
       }
     } catch {
       // Ignore storage errors
@@ -176,6 +174,23 @@ const DRAFT_STORAGE_KEY = 'pjs-closet-canvas-draft-v1';
   // Auto-open canvas pre-loaded with staged "+ Outfit" tray pieces
   const trayAutoOpenedRef = useRef(false);
   useEffect(() => {
+    // Pieces staged while a new look was unfinished join that look
+    if (outfitTrayIds.length > 0 && editing && !editingId && !trayAutoOpenedRef.current) {
+      trayAutoOpenedRef.current = true;
+      setCanvas((prev) => {
+        const top = prev.reduce((m, c) => Math.max(m, c.zIndex), 0);
+        const added = outfitTrayIds
+          .map((id) => garmentMap.get(id))
+          .filter((g): g is Garment => Boolean(g && !g.archived))
+          .filter((g) => !prev.some((c) => c.garmentId === g.id));
+        return [
+          ...prev,
+          ...autoArrangeCanvas(added).map((c) => ({ ...c, zIndex: c.zIndex + top })),
+        ];
+      });
+      onClearTray();
+      return;
+    }
     if (outfitTrayIds.length > 0 && !editing && !trayAutoOpenedRef.current) {
       trayAutoOpenedRef.current = true;
       const trayItems = outfitTrayIds
@@ -193,7 +208,7 @@ const DRAFT_STORAGE_KEY = 'pjs-closet-canvas-draft-v1';
     if (outfitTrayIds.length === 0) {
       trayAutoOpenedRef.current = false;
     }
-  }, [outfitTrayIds, editing, garmentMap]);
+  }, [outfitTrayIds, editing, editingId, garmentMap, onClearTray]);
 
   const pickerItems = useMemo(
     () =>

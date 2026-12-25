@@ -33,6 +33,7 @@ import {
 } from './lib/cloudSync.ts';
 import {
   applyPendingOps,
+  clearDeviceTraces,
   clearOutfitTrayState,
   defaultState,
   deleteOutfitState,
@@ -622,15 +623,21 @@ export function App() {
     (outfit: Outfit) => {
       triggerHaptic('medium');
       const wornAt = new Date().toISOString();
+      const wornOn = toLocalDateString();
       setState((prev) => {
-        const res = logOutfitWearState(prev, outfit.id, wornAt);
+        const res = logOutfitWearState(prev, outfit.id, wornAt, undefined, wornOn);
         if (!res) return prev;
+        if (res.undo.entries.length === 0) {
+          showToast({ message: `“${outfit.name}” is already logged today` });
+          return prev;
+        }
         queueCloudOp({
           id: makeId(),
           type: 'outfit.wear',
           payload: {
             outfitId: outfit.id,
             wornAt,
+            wornOn,
             entries: res.undo.entries.map((e) => ({ logId: e.logId, itemId: e.itemId })),
           },
           createdAt: wornAt,
@@ -740,7 +747,7 @@ export function App() {
       const items = suggestion.itemIds
         .map((id) => state.garments.find((g) => g.id === id))
         .filter((g): g is Garment => Boolean(g && !g.archived));
-      const outfit: Outfit = {
+      const draft: Outfit = {
         id: makeId(),
         name: suggestion.title,
         notes: suggestion.reason,
@@ -753,15 +760,25 @@ export function App() {
         updatedAt: now,
       };
       setState((prev) => {
-        const withOutfit = upsertOutfitState(prev, outfit);
+        // The same pieces again are the same look, not another entry in Saved looks
+        const key = (ids: string[]) => [...ids].sort().join();
+        const existing = prev.outfits.find((o) => key(o.itemIds) === key(draft.itemIds));
+        const outfit = existing ?? draft;
+        const withOutfit = existing ? prev : upsertOutfitState(prev, outfit);
         const res = logOutfitWearState(withOutfit, outfit.id, now, undefined, wornOn);
-        if (!res) return withOutfit;
-        queueCloudOp({
-          id: makeId(),
-          type: 'outfit.upsert',
-          payload: { outfit },
-          createdAt: now,
-        });
+        if (!res) return prev;
+        if (res.undo.entries.length === 0) {
+          showToast({ message: 'These pieces are already logged for that day' });
+          return prev;
+        }
+        if (!existing) {
+          queueCloudOp({
+            id: makeId(),
+            type: 'outfit.upsert',
+            payload: { outfit },
+            createdAt: now,
+          });
+        }
         queueCloudOp({
           id: makeId(),
           type: 'outfit.wear',
@@ -774,12 +791,13 @@ export function App() {
           createdAt: now,
         });
         showToast({
-          message: `Saved & logged “${outfit.name}”`,
+          message: existing ? `Logged “${outfit.name}”` : `Saved & logged “${outfit.name}”`,
           undoLabel: 'Undo',
           onUndo: () => {
-            setState((current) =>
-              deleteOutfitState(undoOutfitWearState(current, res.undo), outfit.id),
-            );
+            setState((current) => {
+              const undone = undoOutfitWearState(current, res.undo);
+              return existing ? undone : deleteOutfitState(undone, outfit.id);
+            });
             const at = new Date().toISOString();
             queueCloudOp({
               id: makeId(),
@@ -787,12 +805,14 @@ export function App() {
               payload: res.undo,
               createdAt: at,
             });
-            queueCloudOp({
-              id: makeId(),
-              type: 'outfit.delete',
-              payload: { outfitId: outfit.id },
-              createdAt: at,
-            });
+            if (!existing) {
+              queueCloudOp({
+                id: makeId(),
+                type: 'outfit.delete',
+                payload: { outfitId: outfit.id },
+                createdAt: at,
+              });
+            }
           },
         });
         return res.nextState;
@@ -871,6 +891,7 @@ export function App() {
     setSyncError(null);
     setCloudModalOpen(false);
     setSelectedId(null);
+    clearDeviceTraces();
     setState(() => defaultState()); // leave no wardrobe data behind on this device
     showToast({ message: 'Disconnected. Your closet was removed from this device.' });
   }, [showToast]);

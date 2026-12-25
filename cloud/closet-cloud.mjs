@@ -110,12 +110,36 @@ Usage:
   node cloud/closet-cloud.mjs add --meta-file <item.json> --thumb <thumb.webp> --full <full.webp> [--original <raw.jpg>]
   node cloud/closet-cloud.mjs update <id> --meta-file <patch.json>
   node cloud/closet-cloud.mjs wear <id> [--note "..."] [--day YYYY-MM-DD]
-  node cloud/closet-cloud.mjs restore --backup <backup.zip-or-dir>
+  node cloud/closet-cloud.mjs restore --backup <backup.zip-or-dir> [--force]
   node cloud/closet-cloud.mjs style pending
   node cloud/closet-cloud.mjs style answer <request-id> --file <outfits.json>
   node cloud/closet-cloud.mjs acquisitions list [--status suggested|saved|dismissed|bought]
   node cloud/closet-cloud.mjs prefs get
   node cloud/closet-cloud.mjs prefs set <key> <value>`);
+}
+
+function localDay(date = new Date()) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+/** Reads an uncompressed (STORE) .zip produced by backupExport.ts into a Map<name, Buffer>. */
+function readStoreZip(zipPath) {
+  const buf = fs.readFileSync(zipPath);
+  const files = new Map();
+  let off = 0;
+  while (off + 30 <= buf.length && buf.readUInt32LE(off) === 0x04034b50) {
+    const method = buf.readUInt16LE(off + 8);
+    const compSize = buf.readUInt32LE(off + 18);
+    const nameLen = buf.readUInt16LE(off + 26);
+    const extraLen = buf.readUInt16LE(off + 28);
+    const name = buf.subarray(off + 30, off + 30 + nameLen).toString('utf8');
+    const dataStart = off + 30 + nameLen + extraLen;
+    if (dataStart + compSize > buf.length) throw new Error(`Backup is cut off at ${name}. Export it again.`);
+    if (method !== 0) throw new Error(`Unsupported ZIP compression method (${method}) for ${name}. Extract the folder first.`);
+    files.set(name, buf.subarray(dataStart, dataStart + compSize));
+    off = dataStart + compSize;
+  }
+  return files;
 }
 
 async function main() {
@@ -182,29 +206,6 @@ async function main() {
     return;
   }
 
-function localDay(date = new Date()) {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
-}
-
-/** Reads an uncompressed (STORE) .zip produced by backupExport.ts into a Map<name, Buffer>. */
-function readStoreZip(zipPath) {
-  const buf = fs.readFileSync(zipPath);
-  const files = new Map();
-  let off = 0;
-  while (off + 30 <= buf.length && buf.readUInt32LE(off) === 0x04034b50) {
-    const method = buf.readUInt16LE(off + 8);
-    const compSize = buf.readUInt32LE(off + 18);
-    const nameLen = buf.readUInt16LE(off + 26);
-    const extraLen = buf.readUInt16LE(off + 28);
-    const name = buf.subarray(off + 30, off + 30 + nameLen).toString('utf8');
-    const dataStart = off + 30 + nameLen + extraLen;
-    if (method !== 0) throw new Error(`Unsupported ZIP compression method (${method}) for ${name}. Extract the folder first.`);
-    files.set(name, buf.subarray(dataStart, dataStart + compSize));
-    off = dataStart + compSize;
-  }
-  return files;
-}
-
   if (cmd === 'add') {
     if (!flags['meta-file'] || !flags.thumb || !flags.full) {
       throw new Error('add requires --meta-file, --thumb, and --full');
@@ -219,8 +220,7 @@ function readStoreZip(zipPath) {
     }
     const item = {
       id: meta.id || crypto.randomUUID(),
-      acquiredOn: meta.acquiredOn || localDay(),
-      initialWears: Number(meta.initialWears || 0),
+      initialWears: Number(meta.initialWears ?? meta.wearCount ?? 0),
       ...meta,
       isDemo: false,
       archived: Boolean(meta.archived),
@@ -234,9 +234,8 @@ function readStoreZip(zipPath) {
   if (cmd === 'restore') {
     if (!flags.backup) throw new Error('restore requires --backup <backup.zip-or-dir>');
     const target = path.resolve(flags.backup);
-    const stat = fs.statSync(target);
     let getFile;
-    if (stat.isDirectory()) {
+    if (fs.statSync(target).isDirectory()) {
       getFile = (name) => {
         const p = path.join(target, name);
         return fs.existsSync(p) ? fs.readFileSync(p) : null;
@@ -248,34 +247,75 @@ function readStoreZip(zipPath) {
     const backupBuf = getFile('closet-backup.json');
     if (!backupBuf) throw new Error('Backup is missing closet-backup.json');
     const payload = JSON.parse(backupBuf.toString('utf8'));
-    let itemsRestored = 0, outfitsRestored = 0, logsRestored = 0;
+    const garments = (payload.garments || []).filter((g) => !g.isDemo);
+    const ids = new Set(garments.map((g) => g.id));
+    const logs = (payload.wearLogs || []).filter((l) => ids.has(l.itemId));
+    const outfits = (payload.outfits || []).filter((o) => !o.isDemo);
 
-    for (const g of payload.garments || []) {
-      const thumbBuf = getFile(`images/${g.slug}-thumb.webp`);
-      const fullBuf = getFile(`images/${g.slug}-full.webp`);
+    const current = await callApi('bootstrap');
+    if ((current.items || []).length > 0 && !flags.force) {
+      throw new Error(
+        `This closet already has ${current.items.length} pieces. Restoring overwrites pieces with the same id. ` +
+          'Add --force to continue, for example to resume an interrupted restore.',
+      );
+    }
+
+    const missingImages = [];
+    for (const [i, g] of garments.entries()) {
+      // Current exports add the end of the id to the name; older ones used the slug alone
+      const image = (kind) => {
+        const buf =
+          getFile(`images/${g.slug}--${g.id.slice(-8)}-${kind}.webp`) ??
+          getFile(`images/${g.slug}-${kind}.webp`);
+        if (!buf) missingImages.push(`${g.slug} (${kind})`);
+        return buf?.toString('base64');
+      };
+      const thumbBase64 = image('thumb');
+      const fullBase64 = image('full');
+      const logged = logs.filter((l) => l.itemId === g.id).length;
       await callApi('item.upsert', {
-        item: g,
-        thumbBase64: thumbBuf ? thumbBuf.toString('base64') : undefined,
-        fullBase64: fullBuf ? fullBuf.toString('base64') : undefined,
+        item: {
+          ...g,
+          deletedAt: null,
+          initialWears: g.initialWears ?? Math.max(0, (g.wearCount || 0) - logged),
+          // Ids from the backup point at the old Drive; keep one only if there is no file to upload
+          thumbFileId: thumbBase64 ? undefined : g.thumbFileId,
+          fullFileId: fullBase64 ? undefined : g.fullFileId,
+          originalFileId: undefined,
+        },
+        thumbBase64,
+        fullBase64,
       });
-      itemsRestored++;
+      console.error(`Restored ${i + 1}/${garments.length}`);
     }
-    for (const o of payload.outfits || []) {
-      await callApi('outfit.upsert', { outfit: o });
-      outfitsRestored++;
+    for (const outfit of outfits) await callApi('outfit.upsert', { outfit });
+    for (let i = 0; i < logs.length; i += 500) {
+      await callApi('wear.import', { logs: logs.slice(i, i + 500) });
     }
-    for (const l of payload.wearLogs || []) {
-      await callApi('wear.log', {
-        logId: l.id,
-        itemId: l.itemId,
-        outfitId: l.outfitId || '',
-        wornAt: l.wornAt,
-        wornOn: l.wornOn || String(l.wornAt || '').slice(0, 10),
-        note: l.note || '',
-      });
-      logsRestored++;
-    }
-    console.log(JSON.stringify({ ok: true, itemsRestored, outfitsRestored, logsRestored }, null, 2));
+
+    const after = await callApi('bootstrap');
+    const has = (list, id) => (list || []).some((x) => x.id === id);
+    const lost = [
+      ...garments.filter((g) => !has(after.items, g.id)),
+      ...outfits.filter((o) => !has(after.outfits, o.id)),
+      ...logs.filter((l) => !has(after.wearLogs, l.id)),
+    ].length;
+    const ok = lost === 0 && missingImages.length === 0;
+    console.log(
+      JSON.stringify(
+        {
+          ok,
+          itemsRestored: garments.length,
+          outfitsRestored: outfits.length,
+          logsRestored: logs.length,
+          recordsNotFoundAfterwards: lost,
+          missingImages,
+        },
+        null,
+        2,
+      ),
+    );
+    if (!ok) process.exitCode = 1;
     return;
   }
 

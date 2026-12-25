@@ -1,4 +1,9 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeBackend } from './gas-mock.mjs';
 
@@ -120,6 +125,116 @@ for (const size of ['10-12', '032', '=1+1']) {
   assert.equal(be.cli('style.list').requests.length, 1);
   assert.equal(be.stats.fetchWhileLocked, false);
   assert.ok(!be.stats.lastFetch.u.includes('secret'));
+}
+
+// A Sheet written by an earlier version upgrades by itself: nothing shifts, wears carry over
+{
+  const be = makeBackend(CODE);
+  const v2Items = [
+    'id', 'slug', 'name', 'description', 'category', 'subcategory', 'brand', 'size', 'color',
+    'material', 'condition', 'seasons_json', 'occasions_json', 'notes', 'thumb_file_id',
+    'full_file_id', 'dominant_hex', 'dominant_luminance', 'manual_order', 'wear_count',
+    'last_worn', 'archived', 'is_demo', 'created_at', 'updated_at',
+  ];
+  const tab = (name, rows) => {
+    const sheet = be.ctx.SpreadsheetApp.getActiveSpreadsheet().insertSheet(name);
+    sheet.getRange(1, 1, rows.length, rows[0].length).setValues(rows);
+  };
+  const late = '2026-12-20T20:30:00.000Z'; // already the 21st in the Sheet's zone
+  const coat = {
+    id: 'c1', name: 'Coat', category: 'Outerwear', dominant_hex: '#112233',
+    dominant_luminance: 0.12, wear_count: 13, last_worn: late, archived: false,
+  };
+  const blank = v2Items.map(() => '');
+  tab('Items', [v2Items, blank, v2Items.map((h) => coat[h] ?? '')]);
+  tab('WearLogs', [
+    ['id', 'item_id', 'outfit_id', 'worn_at', 'note'],
+    ['L1', 'c1', 'o1', late, 'Evening'],
+  ]);
+  const read = () => be.cli('bootstrap');
+  const [item] = read().items;
+  assert.deepEqual(
+    [item.dominantHex, item.dominantLuminance, item.wearCount, item.initialWears, item.lastWorn],
+    ['#112233', 0.12, 13, 12, '2026-12-21'],
+  );
+  assert.deepEqual([read().wearLogs[0].wornOn, read().wearLogs[0].note], ['2026-12-21', 'Evening']);
+  assert.equal(Object.values(be.files).filter((f) => f.folderId === 'backups-folder').length, 1);
+  be.cli('wear.log', { logId: 'L2', itemId: 'c1', wornAt: T1, wornOn: '2026-12-22' });
+  assert.equal(read().items[0].wearCount, 14);
+  be.cli('wear.log', { logId: 'L3', itemId: 'c1', wornAt: T1, wornOn: '2026-11-01' });
+  assert.equal(read().items[0].lastWorn, '2026-12-22');
+}
+
+// Rearranged columns stop with a clear message instead of reading shifted data
+{
+  const be = makeBackend(CODE);
+  const sheet = be.ctx.SpreadsheetApp.getActiveSpreadsheet().insertSheet('WearLogs');
+  sheet.getRange(1, 1, 1, 5).setValues([['id', 'outfit_id', 'item_id', 'worn_at', 'note']]);
+  assert.match(be.cli('bootstrap').error, /column 2 should be "item_id"/);
+}
+
+// The CLI restores the app's own export into an empty closet: images, counts, looks
+{
+  const { buildZipArchive } = await import('../src/lib/backupExport.ts');
+  const be = makeBackend(CODE);
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => res.end(JSON.stringify(be.raw(JSON.parse(body)))));
+  });
+  await new Promise((done) => server.listen(0, done));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'closet-'));
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  for (const d of ['cloud', 'src']) fs.cpSync(path.join(root, d), path.join(dir, d), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'data'));
+  fs.writeFileSync(
+    path.join(dir, 'data', 'cloud.json'),
+    JSON.stringify({ apiUrl: `http://localhost:${server.address().port}`, apiToken: 'tok' }),
+  );
+  const garments = ['aaaaaaaa-1111', 'bbbbbbbb-2222'].map((id, i) => ({
+    id, slug: 'navy-tee', name: 'Navy Tee', category: 'Tops', thumbFileId: 'OLD', fullFileId: 'OLD',
+    wearCount: [3, 12][i], initialWears: [1, undefined][i],
+  }));
+  const wearLogs = ['2026-12-01', '2026-12-02'].flatMap((d) =>
+    garments.map((g, i) => ({ id: d + i, itemId: g.id, outfitId: 'o1', wornAt: `${d}T05:00:00.000Z`, wornOn: d })),
+  );
+  const outfits = [{ id: 'o1', name: 'Look', itemIds: garments.map((g) => g.id), canvas: [], wearCount: 2 }];
+  const bytes = (s) => new TextEncoder().encode(s);
+  const zip = path.join(dir, 'backup.zip');
+  fs.writeFileSync(zip, buildZipArchive([
+    { name: 'closet-backup.json', data: bytes(JSON.stringify({ garments, outfits, wearLogs })) },
+    ...garments.flatMap((g) => ['thumb', 'full'].map((k) => ({
+      name: `images/${g.slug}--${g.id.slice(-8)}-${k}.webp`, data: bytes(g.id + k),
+    }))),
+  ]));
+  const restore = (...flags) => new Promise((done) => {
+    const p = spawn(process.execPath, ['--experimental-strip-types', path.join(dir, 'cloud/closet-cloud.mjs'), 'restore', '--backup', zip, ...flags]);
+    p.on('close', done);
+  });
+  assert.equal(await restore(), 0);
+  assert.notEqual(await restore(), 0, 'A closet with pieces needs --force');
+  assert.equal(await restore('--force'), 0);
+  server.close();
+  fs.rmSync(dir, { recursive: true });
+  const after = be.cli('bootstrap');
+  assert.deepEqual(after.items.map((g) => g.wearCount), [3, 12]);
+  assert.deepEqual([after.outfits[0].wearCount, after.wearLogs.length], [2, 4]);
+  for (const g of after.items) {
+    const { image } = be.cli('image.get', { fileId: g.thumbFileId });
+    assert.equal(Buffer.from(image.base64, 'base64').toString(), g.id + 'thumb');
+  }
+}
+
+// Every site the app calls must be allowed by the build's security policy
+{
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const allowed = fs.readFileSync(path.join(root, 'vite.config.ts'), 'utf8').match(/connect-src[^"]+/)[0];
+  const lib = path.join(root, 'src', 'lib');
+  for (const f of fs.readdirSync(lib)) {
+    for (const [host] of fs.readFileSync(path.join(lib, f), 'utf8').matchAll(/https:\/\/[\w.-]*open-meteo\.com/g)) {
+      assert.ok(allowed.includes(host), `${host} (${f}) is missing from connect-src in vite.config.ts`);
+    }
+  }
 }
 
 console.log('BACKEND CHECKS PASSED (Code.gs against in-memory Sheets and Drive)');

@@ -14,6 +14,18 @@ import type {
 } from '../types/closet.ts';
 
 const STORAGE_KEY = 'pjs-closet-store-v1';
+export const CANVAS_DRAFT_KEY = 'pjs-closet-canvas-draft-v1';
+export const CITY_KEY = 'pjs-closet-city-v1';
+
+/** Personal leftovers kept outside the main store. */
+export function clearDeviceTraces(): void {
+  try {
+    sessionStorage.removeItem(CANVAS_DRAFT_KEY);
+    localStorage.removeItem(CITY_KEY);
+  } catch {
+    // Storage blocked: nothing was saved either
+  }
+}
 
 export function makeId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -134,7 +146,6 @@ function recomputeGarmentWearStats(
   garments: Garment[],
   wearLogs: WearLogEntry[],
   targetIds: Set<string>,
-  fallbacks: Record<string, string | null> = {},
 ): Garment[] {
   const now = new Date().toISOString();
   return garments.map((g) => {
@@ -142,11 +153,12 @@ function recomputeGarmentWearStats(
     const itemLogs = wearLogs.filter((l) => l.itemId === g.id);
     const hasInitial = typeof g.initialWears === 'number';
     const nextCount = hasInitial ? g.initialWears! + itemLogs.length : g.wearCount + 1;
-    const fallback = fallbacks[g.id] !== undefined ? fallbacks[g.id] : g.lastWorn;
+    const latest = latestWearDay(itemLogs, null);
     return {
       ...g,
       wearCount: nextCount,
-      lastWorn: latestWearDay(itemLogs, itemLogs.length === 0 && hasInitial ? fallback : null) ?? fallback,
+      // Never backwards: lastWorn may come from before the archive had logs
+      lastWorn: latest && (!g.lastWorn || latest > g.lastWorn) ? latest : g.lastWorn,
       updatedAt: now,
     };
   });
@@ -339,7 +351,7 @@ export function logOutfitWearState(
   for (const itemId of memberIds) {
     const g = garmentMap.get(itemId);
     if (!g || (g.archived && !knownEntries)) continue;
-    if (!knownEntries && isLoggedOnDay(state.wearLogs, itemId, wornOn)) {
+    if (isLoggedOnDay(state.wearLogs, itemId, wornOn)) {
       skippedCount++;
       continue;
     }
@@ -378,7 +390,10 @@ export function logOutfitWearState(
         o.id === outfitId
           ? {
               ...o,
-              wearCount: o.wearCount + 1,
+              // Same rule as the server: one wear per look per day
+              wearCount:
+                o.wearCount +
+                (state.wearLogs.some((l) => l.outfitId === o.id && logDay(l) === wornOn) ? 0 : 1),
               lastWorn: !o.lastWorn || wornOn > o.lastWorn ? wornOn : o.lastWorn,
               updatedAt: now,
             }
@@ -533,14 +548,17 @@ export function restoreDemoState(state: ClosetState): ClosetState {
  * has an operation but its reply was lost.
  */
 export function applyPendingOps(state: ClosetState, ops: PendingOperation[]): ClosetState {
+  // Writes queued by an earlier version carry no wornOn; use the day they were made, not today
+  const dayOf = (p: { wornAt: string; wornOn?: string }) =>
+    p.wornOn ?? toLocalDateString(new Date(p.wornAt));
   return ops.reduce((s, op) => {
     const hasLog = (id: string) => s.wearLogs.some((l) => l.id === id);
     switch (op.type) {
       case 'wear.log': {
-        const { logId, itemId, wornAt, wornOn } = op.payload;
+        const { logId, itemId, wornAt } = op.payload;
         return hasLog(logId)
           ? s
-          : (logWearState(s, itemId, wornAt, logId, wornOn)?.nextState ?? s);
+          : (logWearState(s, itemId, wornAt, logId, dayOf(op.payload))?.nextState ?? s);
       }
       case 'wear.undo':
         return undoWearState(s, op.payload.itemId, op.payload.logId, {
@@ -572,9 +590,9 @@ export function applyPendingOps(state: ClosetState, ops: PendingOperation[]): Cl
       case 'outfit.delete':
         return deleteOutfitState(s, op.payload.outfitId);
       case 'outfit.wear': {
-        const { outfitId, wornAt, wornOn, entries } = op.payload;
+        const { outfitId, wornAt, entries } = op.payload;
         if (entries.some((e) => hasLog(e.logId))) return s;
-        return logOutfitWearState(s, outfitId, wornAt, entries, wornOn)?.nextState ?? s;
+        return logOutfitWearState(s, outfitId, wornAt, entries, dayOf(op.payload))?.nextState ?? s;
       }
       case 'outfit.wearUndo':
         return undoOutfitWearState(s, op.payload);

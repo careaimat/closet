@@ -20,10 +20,16 @@ class Sheet {
   constructor(name, stats) { this.name = name; this.rows = []; this.fmt = {}; this.stats = stats; }
   getLastRow() { this.stats.calls++; return this.rows.length; }
   getLastColumn() { this.stats.calls++; return this.rows.reduce((m, r) => Math.max(m, r ? r.length : 0), 0); }
-  getMaxRows() { return 1000; } insertRowsAfter() {} setFrozenRows() {}
+  // Like the real thing, a new tab is 1000 x 26 and reaching past that throws
+  getMaxRows() { return (this.maxRows ??= 1000); } insertRowsAfter(_, n) { this.maxRows = this.getMaxRows() + n; }
+  getMaxColumns() { return (this.maxCols ??= 26); } insertColumnsAfter(_, n) { this.maxCols = this.getMaxColumns() + n; }
+  setFrozenRows() {}
   f(r, c) { return this.fmt[r + ':' + c] ?? this.fmt['*:' + c]; }
   getRange(r, c, nr = 1, nc = 1) {
     const s = this; s.stats.calls++;
+    if (nr < 1 || nc < 1 || r + nr - 1 > s.getMaxRows() || c + nc - 1 > s.getMaxColumns()) {
+      throw new Error('The coordinates of the range are outside the dimensions of the sheet.');
+    }
     return {
       getValues() { s.stats.reads++; return Array.from({ length: nr }, (_, i) => Array.from({ length: nc }, (_, j) => s.rows[r - 1 + i]?.[c - 1 + j] ?? '')); },
       getValue() { return this.getValues()[0][0]; },
@@ -42,7 +48,7 @@ export function makeBackend(codePath, props = {}) {
   const drive = {
     addFile(id, folderId, name = id) { files[id] = { id, folderId, name, trashed: false, bytes: Buffer.from('x'), type: 'image/webp' }; },
   };
-  const wrapFile = (f) => ({ getId: () => f.id, isTrashed: () => f.trashed, setTrashed: (t) => { stats.driveCalls++; f.trashed = t; }, getDateCreated: () => f.created ?? new Date(), makeCopy: (name, folder) => { const fid = 'copy-' + crypto.randomUUID(); files[fid] = { id: fid, folderId: folder.getId(), name, trashed: false, bytes: Buffer.from('sheet'), type: 'application/vnd.google-apps.spreadsheet', created: new Date() }; return wrapFile(files[fid]); }, getParents: () => { let d = false; stats.driveCalls++; return { hasNext: () => !d, next: () => { d = true; return { getId: () => f.folderId }; } }; }, getBlob: () => ({ getContentType: () => f.type, getBytes: () => signed(f.bytes) }) });
+  const wrapFile = (f) => ({ getId: () => f.id, getName: () => f.name, isTrashed: () => f.trashed, setTrashed: (t) => { stats.driveCalls++; f.trashed = t; }, getDateCreated: () => f.created ?? new Date(), makeCopy: (name, folder) => { const fid = 'copy-' + crypto.randomUUID(); files[fid] = { id: fid, folderId: folder.getId(), name, trashed: false, bytes: Buffer.from('sheet'), type: 'application/vnd.google-apps.spreadsheet', created: new Date() }; return wrapFile(files[fid]); }, getParents: () => { let d = false; stats.driveCalls++; return { hasNext: () => !d, next: () => { d = true; return { getId: () => f.folderId }; } }; }, getBlob: () => ({ getContentType: () => f.type, getBytes: () => signed(f.bytes) }) });
   const wrapFolder = (id) => ({ getId: () => id, isTrashed: () => false, getFiles: () => { const list = Object.values(files).filter((f) => f.folderId === id); let i = 0; return { hasNext: () => i < list.length, next: () => wrapFile(list[i++]) }; }, createFile: (b) => { const fid = 'f' + crypto.randomUUID(); files[fid] = { id: fid, folderId: id, name: b.name, trashed: false, bytes: toBuf(b.getBytes()), type: b.type || 'image/webp', created: new Date() }; return wrapFile(files[fid]); } });
   drive.addFile('active-ss', 'root', "PJ's Closet");
   const triggers = [];
@@ -54,11 +60,12 @@ export function makeBackend(codePath, props = {}) {
     LockService: { getScriptLock: () => ({ waitLock() { stats.locked = true; }, tryLock() { return true; }, releaseLock() { stats.locked = false; } }) },
     ScriptApp: { WeekDay: { SUNDAY: 'SUNDAY' }, getProjectTriggers: () => triggers, newTrigger: (fn) => ({ timeBased() { return this; }, onWeekDay() { return this; }, atHour() { return this; }, create() { triggers.push({ getHandlerFunction: () => fn }); } }) },
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (t) => ({ t, setMimeType() { return this; } }) },
-    SpreadsheetApp: { flush() {}, getActiveSpreadsheet: () => ({ getId: () => 'active-ss', getSheetByName: (n) => sheets[n] ?? null, insertSheet: (n) => (sheets[n] = new Sheet(n, stats)) }) },
+    SpreadsheetApp: { flush() {}, getActiveSpreadsheet: () => ({ getSpreadsheetTimeZone: () => 'Asia/Almaty', getId: () => 'active-ss', getSheetByName: (n) => sheets[n] ?? null, insertSheet: (n) => (sheets[n] = new Sheet(n, stats)) }) },
     DriveApp: { getFolderById: (id) => { stats.driveCalls++; if (!folders[id]) throw new Error('no folder'); return wrapFolder(id); }, getFoldersByName: (name) => { const found = Object.keys(folders).filter((k) => folders[k] === name); let done = false; return { hasNext: () => found.length > 0 && !done, next: () => { done = true; return wrapFolder(found[0]); } }; }, createFolder: (name) => { const id = name === "PJ's Closet Backups" ? 'backups-folder' : 'closet-folder'; folders[id] = name; return wrapFolder(id); }, getFileById: (id) => { stats.driveCalls++; if (!files[id]) throw new Error('no file'); return wrapFile(files[id]); } },
     UrlFetchApp: { fetch: (u, o) => { stats.fetchWhileLocked = !!stats.locked; stats.lastFetch = { u, o }; return props.__ai ? props.__ai(u, o) : (() => { throw new Error('no ai'); })(); } },
     Utilities: {
       getUuid: () => crypto.randomUUID(), sleep() {},
+      formatDate: (d, timeZone) => new Intl.DateTimeFormat('en-CA', { timeZone }).format(d),
       computeHmacSha256Signature: (v, k) => signed(crypto.createHmac('sha256', toBuf(k)).update(toBuf(v)).digest()),
       base64Encode: (b) => toBuf(b).toString('base64'), base64Decode: (s) => signed(Buffer.from(s, 'base64')),
       base64EncodeWebSafe: (b) => toBuf(b).toString('base64').replace(/\+/g, '-').replace(/\//g, '_'),

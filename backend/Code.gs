@@ -40,20 +40,22 @@ const SHEET_SCHEMAS = {
     'notes',
     'thumb_file_id',
     'full_file_id',
-    'original_file_id',
     'dominant_hex',
     'dominant_luminance',
     'manual_order',
-    'pinned',
-    'initial_wears',
-    'acquired_on',
     'wear_count',
     'last_worn',
     'archived',
     'is_demo',
-    'deleted_at',
     'created_at',
     'updated_at',
+    // Added in v3. Rows are read and written by position, so new columns go LAST:
+    // anywhere else, every existing Sheet would be read shifted.
+    'original_file_id',
+    'pinned',
+    'initial_wears',
+    'acquired_on',
+    'deleted_at',
   ],
   Outfits: [
     'id',
@@ -66,7 +68,7 @@ const SHEET_SCHEMAS = {
     'created_at',
     'updated_at',
   ],
-  WearLogs: ['id', 'item_id', 'outfit_id', 'worn_at', 'worn_on', 'note'],
+  WearLogs: ['id', 'item_id', 'outfit_id', 'worn_at', 'note', 'worn_on'],
   StyleRequests: [
     'id',
     'prompt',
@@ -112,6 +114,7 @@ const NON_TEXT_COLUMNS = [
 
 const SCHEMA_VERSION = '3';
 const MAX_WEEKLY_BACKUPS = 8;
+const BACKUP_PREFIX = "PJ's Closet Backup ";
 
 const SESSION_TTL_SECONDS = 90 * 24 * 60 * 60; // 90 days
 const MAX_BATCH_IMAGES = 12;
@@ -122,7 +125,7 @@ const MAX_UNLOCK_FAILURES = 10;
  * the private Drive folder, and the session signing secret.
  */
 function setupCloset() {
-  ensureSchema_();
+  upgradeSchema_(true);
   const folder = getImageFolder_();
   getSessionSecret_();
   const props = PropertiesService.getScriptProperties();
@@ -172,6 +175,8 @@ function doPost(e) {
       return jsonOut_({ ok: false, error: auth.error || 'Unauthorized', code: 'UNAUTHORIZED' });
     }
 
+    upgradeSchema_(false);
+
     switch (action) {
       case 'ping':
         return jsonOut_({
@@ -203,6 +208,9 @@ function doPost(e) {
 
       case 'wear.log':
         return jsonOut_(handleWearLog_(body));
+
+      case 'wear.import':
+        return jsonOut_(handleWearImport_(body));
 
       case 'wear.undo':
         return jsonOut_(handleWearUndo_(body));
@@ -463,7 +471,7 @@ function handleBootstrap_() {
       itemId: String(r.item_id || ''),
       outfitId: r.outfit_id ? String(r.outfit_id) : undefined,
       wornAt: wornAt,
-      wornOn: String(r.worn_on || (wornAt ? wornAt.slice(0, 10) : '')),
+      wornOn: String(r.worn_on || localDay_(wornAt)),
       note: r.note ? String(r.note) : undefined,
     };
   });
@@ -603,7 +611,8 @@ function handleItemUpsert_(body) {
     }
     if (body.originalBase64) {
       const ext = String(body.originalExt || 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg';
-      const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+      const mimes = { png: 'image/png', webp: 'image/webp', heic: 'image/heic', heif: 'image/heif' };
+      const mime = mimes[ext] || 'image/jpeg';
       originalFileId = saveWebpToDrive_(slug + '-original.' + ext, body.originalBase64, originalFileId, mime);
     }
 
@@ -649,7 +658,8 @@ function handleItemUpsert_(body) {
       initial_wears:
         item.initialWears !== undefined
           ? Number(item.initialWears)
-          : Number(existing.initial_wears || 0),
+          : // A new piece that arrives with wears but no logs keeps them as its starting count
+            Number((found ? existing.initial_wears : item.wearCount) || 0),
       acquired_on:
         item.acquiredOn !== undefined
           ? item.acquiredOn || ''
@@ -768,7 +778,7 @@ function handleWearLog_(body) {
   if (!itemId) return { ok: false, error: 'Missing itemId' };
   const logId = String(body.logId || Utilities.getUuid());
   const wornAt = String(body.wornAt || new Date().toISOString());
-  const wornOn = String(body.wornOn || wornAt.slice(0, 10));
+  const wornOn = String(body.wornOn || localDay_(wornAt));
   const res = applyWear_(
     [{ logId: logId, itemId: itemId }],
     body.outfitId ? String(body.outfitId) : '',
@@ -793,13 +803,13 @@ function applyWear_(entries, outfitId, wornAt, note, wornOn) {
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
   try {
-    const day = String(wornOn || wornAt.slice(0, 10));
+    const day = String(wornOn || localDay_(wornAt));
     const existingLogs = readTable_('WearLogs');
     const knownLogIds = {};
     const wornOnDay = {};
     existingLogs.forEach(function (r) {
       knownLogIds[String(r.id)] = true;
-      const rDay = String(r.worn_on || isoText_(r.worn_at).slice(0, 10));
+      const rDay = String(r.worn_on || localDay_(r.worn_at));
       if (rDay) wornOnDay[String(r.item_id) + '|' + rDay] = true;
     });
     const fresh = entries.filter(function (e) {
@@ -819,17 +829,13 @@ function applyWear_(entries, outfitId, wornAt, note, wornOn) {
       SHEET_SCHEMAS.WearLogs,
       logSheet.getLastRow() + 1,
       fresh.map(function (e) {
-        return [String(e.logId), String(e.itemId), outfitId, wornAt, day, label];
+        return [String(e.logId), String(e.itemId), outfitId, wornAt, label, day];
       }),
     );
     const allLogs = readTable_('WearLogs');
     const wornIds = fresh.map(function (e) { return String(e.itemId); });
     recomputeItemCounters_(wornIds, allLogs);
-    if (outfit) {
-      bumpCounters_('Outfits', [outfitId], 1, function (row) {
-        return laterIso_(row.last_worn, day);
-      });
-    }
+    if (outfit) recomputeOutfitCounters_([outfitId], allLogs);
     return { added: fresh.length };
   } finally {
     lock.releaseLock();
@@ -858,9 +864,9 @@ function undoWear_(entries, outfitId, previousOutfitLastWorn) {
     removed.forEach(function (e) { fallback[String(e.itemId)] = e.previousLastWorn || ''; });
     recomputeItemCounters_(Object.keys(fallback), logs, fallback);
     if (outfitId) {
-      bumpCounters_('Outfits', [outfitId], -1, function (row) {
-        return latestWornAt_(logs, 'outfit_id', String(row.id)) || previousOutfitLastWorn || '';
-      });
+      const outfitFallback = {};
+      outfitFallback[outfitId] = previousOutfitLastWorn || '';
+      recomputeOutfitCounters_([outfitId], logs, outfitFallback);
     }
   } finally {
     lock.releaseLock();
@@ -889,31 +895,85 @@ function recomputeItemCounters_(ids, allLogs, fallbacks) {
     const base = Number(row.initial_wears || 0);
     row.wear_count = base + itemLogs.length;
     const latest = itemLogs.reduce(function (max, l) {
-      const d = String(l.worn_on || isoText_(l.worn_at));
+      const d = String(l.worn_on || localDay_(l.worn_at));
       return d > max ? d : max;
     }, '');
-    row.last_worn = latest || (fallbacks && fallbacks[id]) || '';
+    // Undo: the latest log left, else what it was before. Adding: never move backwards,
+    // because last_worn may come from before the archive had logs.
+    row.last_worn = fallbacks ? latest || fallbacks[id] || '' : laterIso_(row.last_worn, latest);
     row.updated_at = now;
     writeRows_(sheet, headers, i + 2, [headers.map(function (h) { return row[h]; })]);
   });
 }
 
-/** Adjusts wear_count by delta and sets last_worn on the given rows of Items or Outfits. */
-function bumpCounters_(tab, ids, delta, nextLastWorn) {
-  const sheet = getSheet_(tab);
-  const lastRow = sheet.getLastRow();
-  if (lastRow < 2) return;
-  const headers = SHEET_SCHEMAS[tab];
-  const rows = sheet.getRange(2, 1, lastRow - 1, headers.length).getValues();
+/** A look's wear count is the number of different days it was logged. */
+function recomputeOutfitCounters_(ids, allLogs, fallbacks) {
+  const sheet = getSheet_('Outfits');
+  const headers = SHEET_SCHEMAS.Outfits;
   const now = new Date().toISOString();
-  rows.forEach(function (values, i) {
-    if (ids.indexOf(String(values[0])) === -1) return;
-    const row = rowObject_(headers, values);
-    row.wear_count = Math.max(0, Number(row.wear_count || 0) + delta);
-    row.last_worn = nextLastWorn(row);
+  ids.forEach(function (id) {
+    const found = findRowById_(sheet, headers, id);
+    if (!found) return;
+    const days = {};
+    let latest = '';
+    allLogs.forEach(function (l) {
+      if (String(l.outfit_id) !== id) return;
+      const d = String(l.worn_on || localDay_(l.worn_at));
+      days[d] = true;
+      if (d > latest) latest = d;
+    });
+    const row = rowObject_(headers, found.values);
+    row.wear_count = Object.keys(days).length;
+    row.last_worn = fallbacks ? latest || fallbacks[id] || '' : laterIso_(row.last_worn, latest);
     row.updated_at = now;
-    writeRows_(sheet, headers, i + 2, [headers.map(function (h) { return row[h]; })]);
+    writeRows_(sheet, headers, found.rowIndex, [headers.map(function (h) { return row[h]; })]);
   });
+}
+
+/**
+ * Restores history in bulk (CLI `restore`). Unlike wear.log it keeps every log as it was,
+ * including old same-day repeats, and skips only ids that already exist.
+ */
+function handleWearImport_(body) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const known = {};
+    readTable_('WearLogs').forEach(function (r) { known[String(r.id)] = true; });
+    const fresh = (Array.isArray(body.logs) ? body.logs : []).filter(function (l) {
+      if (!l.id || !l.itemId || known[String(l.id)]) return false;
+      known[String(l.id)] = true;
+      return true;
+    });
+    const sheet = getSheet_('WearLogs');
+    writeRows_(
+      sheet,
+      SHEET_SCHEMAS.WearLogs,
+      sheet.getLastRow() + 1,
+      fresh.map(function (l) {
+        const wornAt = String(l.wornAt || '');
+        return [
+          String(l.id),
+          String(l.itemId),
+          String(l.outfitId || ''),
+          wornAt,
+          String(l.note || ''),
+          String(l.wornOn || localDay_(wornAt)),
+        ];
+      }),
+    );
+    const all = readTable_('WearLogs');
+    const unique = function (key) {
+      const seen = {};
+      fresh.forEach(function (l) { if (l[key]) seen[String(l[key])] = true; });
+      return Object.keys(seen);
+    };
+    recomputeItemCounters_(unique('itemId'), all);
+    recomputeOutfitCounters_(unique('outfitId'), all);
+    return { ok: true, added: fresh.length };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 /* ─────────────────────────── Outfits & Style Requests ─────────────────────────── */
@@ -973,7 +1033,7 @@ function handleOutfitWear_(body) {
     String(body.outfitId || ''),
     wornAt,
     '',
-    String(body.wornOn || wornAt.slice(0, 10)),
+    String(body.wornOn || localDay_(wornAt)),
   );
   return { ok: true };
 }
@@ -1304,32 +1364,91 @@ function ensureSchema_() {
   Object.keys(SHEET_SCHEMAS).forEach(function (name) {
     let sheet = ss.getSheetByName(name);
     const headers = SHEET_SCHEMAS[name];
-    if (!sheet) {
-      sheet = ss.insertSheet(name);
-      sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
-      sheet.setFrozenRows(1);
-    } else if (sheet.getLastRow() === 0) {
+    if (!sheet) sheet = ss.insertSheet(name);
+    // A new tab has 26 columns; Items needs more
+    const reserve = Math.max(headers.length, sheet.getLastColumn()) + 5 - sheet.getMaxColumns();
+    if (reserve > 0) sheet.insertColumnsAfter(sheet.getMaxColumns(), reserve);
+    if (sheet.getLastRow() === 0) {
       sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
       sheet.setFrozenRows(1);
     } else {
       // Non-destructively append any new schema columns on existing sheets
-      const existingWidth = sheet.getLastColumn ? sheet.getLastColumn() : headers.length;
+      const existingWidth = sheet.getLastColumn();
       const existingHeaders = sheet
         .getRange(1, 1, 1, Math.max(1, existingWidth))
         .getValues()[0]
         .map(function (h) { return String(h).trim(); });
       const missing = headers.filter(function (h) { return existingHeaders.indexOf(h) === -1; });
+      const order = existingHeaders.concat(missing);
+      headers.forEach(function (h, i) {
+        if (order[i] === h) return;
+        // Stop before reading or writing anything shifted
+        throw new Error(
+          'Sheet tab "' + name + '": column ' + (i + 1) + ' should be "' + h + '" but is "' +
+            order[i] + '". Restore the original column order, then try again.',
+        );
+      });
       if (missing.length > 0) {
         const startCol = existingHeaders.length + 1;
         sheet.getRange(1, startCol, 1, missing.length).setValues([missing]);
       }
     }
   });
+}
+
+/**
+ * Brings an older Sheet up to SCHEMA_VERSION once, before anything reads it. Runs by itself
+ * on the first request after an update, and keeps a copy of the Sheet from before.
+ */
+function upgradeSchema_(force) {
+  const props = PropertiesService.getScriptProperties();
+  if (!force && props.getProperty('SCHEMA_VERSION') === SCHEMA_VERSION) return;
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
   try {
-    handlePreferencesSet_({ key: 'schema_version', value: SCHEMA_VERSION });
-  } catch (e) {
-    // Non-fatal during initial bootstrap
+    if (props.getProperty('SCHEMA_VERSION') !== SCHEMA_VERSION) {
+      ensureSchema_(); // adds headers only, and stops here if the columns are not as expected
+      if (getSheet_('Items').getLastRow() > 1) runWeeklyBackup();
+      backfillV3_();
+      props.setProperty('SCHEMA_VERSION', SCHEMA_VERSION);
+    } else {
+      ensureSchema_();
+    }
+  } finally {
+    lock.releaseLock();
   }
+  handlePreferencesSet_({ key: 'schema_version', value: SCHEMA_VERSION });
+}
+
+/** Fills v3 columns on rows written by earlier versions. Only touches blank cells and old timestamps. */
+function backfillV3_() {
+  const rewrite = function (tab, change) {
+    const sheet = getSheet_(tab);
+    const count = sheet.getLastRow() - 1;
+    if (count < 1) return;
+    const headers = SHEET_SCHEMAS[tab];
+    const rows = sheet.getRange(2, 1, count, headers.length).getValues();
+    writeRows_(sheet, headers, 2, rows.map(function (values) {
+      if (values[0] === '') return values; // an empty row stays where it is
+      const row = rowObject_(headers, values);
+      change(row);
+      return headers.map(function (h) { return row[h]; });
+    }));
+  };
+  const logCount = {};
+  rewrite('WearLogs', function (r) {
+    r.worn_at = isoText_(r.worn_at);
+    r.worn_on = r.worn_on || localDay_(r.worn_at);
+    logCount[String(r.item_id)] = (logCount[String(r.item_id)] || 0) + 1;
+  });
+  rewrite('Items', function (r) {
+    r.last_worn = localDay_(r.last_worn);
+    // Wears from before logging started become the starting count, so totals carry over
+    if (r.initial_wears === '') {
+      r.initial_wears = Math.max(0, Number(r.wear_count || 0) - (logCount[String(r.id)] || 0));
+    }
+  });
+  rewrite('Outfits', function (r) { r.last_worn = localDay_(r.last_worn); });
 }
 
 /**
@@ -1355,13 +1474,14 @@ function runWeeklyBackup() {
   const matches = DriveApp.getFoldersByName("PJ's Closet Backups");
   const folder = matches.hasNext() ? matches.next() : DriveApp.createFolder("PJ's Closet Backups");
   const stamp = new Date().toISOString().slice(0, 10);
-  const copyFile = DriveApp.getFileById(ss.getId()).makeCopy("PJ's Closet Backup " + stamp, folder);
+  const copyFile = DriveApp.getFileById(ss.getId()).makeCopy(BACKUP_PREFIX + stamp, folder);
 
   const backups = [];
   const iter = folder.getFiles();
   while (iter.hasNext()) {
     const f = iter.next();
-    if (!f.isTrashed()) backups.push(f);
+    // Only prune our own copies, never something else kept in this folder
+    if (!f.isTrashed() && f.getName().indexOf(BACKUP_PREFIX) === 0) backups.push(f);
   }
   backups.sort(function (a, b) {
     return b.getDateCreated().getTime() - a.getDateCreated().getTime();
@@ -1418,17 +1538,20 @@ function isoText_(v) {
   return v ? String(v) : '';
 }
 
+/** Calendar day in the Sheet's own time zone (File > Settings), not UTC. */
+function localDay_(v) {
+  const iso = isoText_(v);
+  if (iso.length <= 10) return iso;
+  const date = new Date(iso);
+  if (isNaN(date.getTime())) return iso.slice(0, 10);
+  const zone = SpreadsheetApp.getActiveSpreadsheet().getSpreadsheetTimeZone();
+  return Utilities.formatDate(date, zone, 'yyyy-MM-dd');
+}
+
 function laterIso_(a, b) {
   const x = isoText_(a);
   const y = isoText_(b);
   return x > y ? x : y;
-}
-
-/** Latest worn_at among log rows where `column` equals `id`, or '' if none remain. */
-function latestWornAt_(logRows, column, id) {
-  return logRows.reduce(function (max, r) {
-    return String(r[column]) === id ? laterIso_(max, r.worn_at) : max;
-  }, '');
 }
 
 function rowObject_(headers, values) {

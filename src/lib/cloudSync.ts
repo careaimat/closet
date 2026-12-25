@@ -41,6 +41,7 @@ export function loadCloudConfig(): CloudConfig | null {
       sessionToken: parsed.sessionToken,
       expiresAt: parsed.expiresAt,
       authMode: parsed.authMode === 'telegram' ? 'telegram' : 'passphrase',
+      styleMode: parsed.styleMode === 'queue' ? 'queue' : 'auto',
       connectedAt: parsed.connectedAt ?? new Date().toISOString(),
     };
   } catch {
@@ -142,6 +143,7 @@ export async function unlockWithPassphrase(
     sessionToken: data.sessionToken,
     expiresAt: typeof data.expiresAt === 'string' ? data.expiresAt : undefined,
     authMode: 'passphrase',
+    styleMode: loadCloudConfig()?.styleMode, // renewing a session must not reset this choice
     connectedAt: new Date().toISOString(),
   };
   saveCloudConfig(cfg);
@@ -165,6 +167,7 @@ export async function authenticateTelegram(
     sessionToken: data.sessionToken,
     expiresAt: typeof data.expiresAt === 'string' ? data.expiresAt : undefined,
     authMode: 'telegram',
+    styleMode: loadCloudConfig()?.styleMode, // renewing a session must not reset this choice
     connectedAt: new Date().toISOString(),
   };
   saveCloudConfig(cfg);

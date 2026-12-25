@@ -27,7 +27,14 @@ Open **Project Settings (gear icon) → Script Properties** and add:
 In the Apps Script editor, select **`setupWeeklyBackup`** and click **Run** once. It saves a weekly Sunday copy of your Google Sheet to a private **`PJ's Closet Backups`** Drive folder and keeps the latest 8 copies automatically.
 
 ### Upgrading an existing deployment
-If you already deployed an older `Code.gs`, replace it with the latest file, run **`setupCloset()`** once (it safely appends any new columns without overwriting your rows), and deploy a new Web App version.
+If you already deployed an older `Code.gs`, do these in order:
+
+1. Replace the code with the latest file and save.
+2. Run **`setupCloset()`** in the editor and approve the permission prompt. This version adds a backup trigger, which needs a new permission, and the web app cannot ask for it. It also copies your Sheet to **`PJ's Closet Backups`**, adds the new columns and carries over existing wear counts.
+3. Check **File → Settings → Time zone** in the Sheet. Days are counted in that zone when a device does not send its own.
+4. **Deploy → Manage deployments → Edit → New version**, which keeps your URL.
+
+Do not reorder or insert columns inside the tabs: rows are read by position.
 
 ## 3. Deploy as Web App
 1. Click **Deploy → New deployment**.

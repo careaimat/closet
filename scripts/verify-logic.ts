@@ -330,4 +330,50 @@ const pinnedSort = sortGarments([
 ]);
 assert.deepEqual(pinnedSort.map((g) => g.id), ['dark-pinned', 'bright']);
 
-console.log('ALL CHECKS PASSED (18 assertion groups)');
+// 19. Replaying queued looks: the day they were made, once per piece, never moving lastWorn back
+const queuedLook = (wornOn?: string): PendingOperation => ({
+  id: 'op-look',
+  type: 'outfit.wear',
+  payload: {
+    outfitId: 'o',
+    wornAt: '2026-12-10T09:00:00.000Z',
+    wornOn,
+    entries: [{ logId: 'NEW', itemId: 's' }],
+  },
+  createdAt: '',
+});
+const lookState: ClosetState = {
+  ...oneShirt,
+  garments: [mk({ id: 's', wearCount: 5, lastWorn: '2026-12-20' })].map((g) => ({
+    ...g,
+    initialWears: 5,
+  })),
+  outfits: [
+    { id: 'o', name: 'o', notes: '', itemIds: ['s'], canvas: [], wearCount: 0, lastWorn: null, createdAt: '', updatedAt: '' },
+  ],
+};
+const replayed = applyPendingOps(lookState, [queuedLook()]);
+assert.equal(replayed.wearLogs[0].wornOn, '2026-12-10');
+assert.deepEqual([replayed.garments[0].wearCount, replayed.garments[0].lastWorn], [6, '2026-12-20']);
+const alreadyWorn = logWearState(lookState, 's', '2026-12-10T05:00:00.000Z', 'OTHER', '2026-12-10')!;
+assert.equal(
+  applyPendingOps(alreadyWorn.nextState, [queuedLook('2026-12-10')]).garments[0].wearCount,
+  6,
+);
+
+// 20. Pieces worn yesterday step back for the next suggestion
+const twoOfEach = ['a', 'b'].flatMap((k) =>
+  (['Tops', 'Bottoms', 'Shoes'] as const).map((category) =>
+    mk({ id: k + category, category, seasons: ['Winter'] }),
+  ),
+);
+const [day1] = generateLocalStyleOutfits('everyday', null, twoOfEach);
+const [day2] = generateLocalStyleOutfits(
+  'everyday',
+  null,
+  twoOfEach,
+  new Map(day1.itemIds.map((id) => [id, 1])),
+);
+assert.notDeepEqual(day1.itemIds, day2.itemIds);
+
+console.log('ALL CHECKS PASSED (20 assertion groups)');

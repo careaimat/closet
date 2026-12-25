@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronLeft, ChevronRight, MapPin } from 'lucide-react';
-import { isLoggedOnDay } from '../lib/closetStore.ts';
-import { toLocalDateString, yesterdayLocalDateString } from '../lib/sorting.ts';
+import { CITY_KEY, isLoggedOnDay } from '../lib/closetStore.ts';
+import { calendarDayDiff, toLocalDateString, yesterdayLocalDateString } from '../lib/sorting.ts';
 import {
   autoArrangeCanvas,
   fetchCityDailyWeather,
@@ -15,8 +15,6 @@ import type {
   WearLogEntry,
   WeatherSnapshot,
 } from '../types/closet.ts';
-
-const CITY_STORAGE_KEY = 'pjs-closet-city-v1';
 
 interface TodayViewProps {
   garments: Garment[];
@@ -35,7 +33,7 @@ export function TodayView({
 }: TodayViewProps) {
   const [city, setCity] = useState<string>(() => {
     try {
-      return localStorage.getItem(CITY_STORAGE_KEY) ?? '';
+      return localStorage.getItem(CITY_KEY) ?? '';
     } catch {
       return '';
     }
@@ -48,7 +46,17 @@ export function TodayView({
   const [index, setIndex] = useState(0);
   const swipeStartX = useRef<number | null>(null);
 
-  const now = useMemo(() => new Date(), []);
+  // This view stays open for days in a saved tab, so "today" has to move on by itself
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const tick = () => setNow(new Date());
+    const timer = window.setInterval(tick, 60_000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, []);
   const todayStr = toLocalDateString(now);
   const yesterdayStr = yesterdayLocalDateString(now);
   const showYesterday = now.getHours() < 12;
@@ -79,7 +87,9 @@ export function TodayView({
     return () => {
       cancelled = true;
     };
-  }, [city]);
+  }, [city, todayStr]);
+
+  useEffect(() => setIndex(0), [todayStr]);
 
   const activeGarments = useMemo(
     () => garments.filter((g) => !g.archived && !g.deletedAt),
@@ -92,8 +102,23 @@ export function TodayView({
 
   const suggestions = useMemo(() => {
     if (activeGarments.length === 0) return [];
-    return generateLocalStyleOutfits('Everyday, clean understated look', weather, activeGarments);
-  }, [activeGarments, weather]);
+    // Leave out today's own wears, or the look would change the moment you log it
+    const daysSinceWorn = new Map<string, number>();
+    for (const l of wearLogs) {
+      const day = l.wornOn ?? l.wornAt.slice(0, 10);
+      if (day >= todayStr) continue;
+      const days = calendarDayDiff(day, new Date(`${todayStr}T12:00:00`));
+      if (days !== null && days < (daysSinceWorn.get(l.itemId) ?? Infinity)) {
+        daysSinceWorn.set(l.itemId, days);
+      }
+    }
+    return generateLocalStyleOutfits(
+      'Everyday, clean understated look',
+      weather,
+      activeGarments,
+      daysSinceWorn,
+    );
+  }, [activeGarments, weather, wearLogs, todayStr]);
 
   const safeIdx = suggestions.length ? index % suggestions.length : 0;
   const current = suggestions[safeIdx] ?? null;
@@ -125,8 +150,8 @@ export function TodayView({
     const trimmed = cityDraft.trim();
     setCity(trimmed);
     try {
-      if (trimmed) localStorage.setItem(CITY_STORAGE_KEY, trimmed);
-      else localStorage.removeItem(CITY_STORAGE_KEY);
+      if (trimmed) localStorage.setItem(CITY_KEY, trimmed);
+      else localStorage.removeItem(CITY_KEY);
     } catch {
       // Ignore storage errors
     }
@@ -278,7 +303,7 @@ export function TodayView({
                   className="primary-action-btn"
                   style={{ flex: 1 }}
                   disabled={allLoggedToday}
-                  onClick={() => onWearLook(current, todayStr)}
+                  onClick={() => onWearLook(current, toLocalDateString())}
                 >
                   {allLoggedToday ? (
                     <>

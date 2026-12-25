@@ -258,11 +258,12 @@ function pickBest(
   isWarm: boolean,
   toneTarget: 'light' | 'dark' | 'contrast',
   varietyPenalty = 4.5,
+  restPenalty: (g: Garment) => number = () => 0,
 ): Garment | null {
   if (pool.length === 0) return null;
   const ranked = [...pool].sort((a, b) => {
-    const aPenalty = usedIds.has(a.id) ? -varietyPenalty : 0;
-    const bPenalty = usedIds.has(b.id) ? -varietyPenalty : 0;
+    const aPenalty = (usedIds.has(a.id) ? -varietyPenalty : 0) - restPenalty(a);
+    const bPenalty = (usedIds.has(b.id) ? -varietyPenalty : 0) - restPenalty(b);
     return (
       scoreGarment(b, occasion, isCold, isWarm, toneTarget) +
       bPenalty -
@@ -308,7 +309,15 @@ export function generateLocalStyleOutfits(
   prompt: string,
   weather: WeatherSnapshot | null,
   garments: Garment[],
+  /** Days since each piece was last worn. Recently worn pieces step back for a week. */
+  daysSinceWorn: Map<string, number> = new Map(),
 ): StyleOutfitSuggestion[] {
+  const rest = (g: Garment): number => {
+    const days = daysSinceWorn.get(g.id);
+    if (days === undefined || days > 7) return 0;
+    // Coats and shoes repeat day to day more naturally than a shirt does
+    return (8 - days) * (g.category === 'Outerwear' || g.category === 'Shoes' ? 0.25 : 0.8);
+  };
   const active = garments.filter((g) => !g.archived);
   const { tempC, isCold, isWarm, isRain, occasion } = parsePromptSignals(prompt, weather);
   const inCategory = (category: Garment['category']) => {
@@ -365,13 +374,13 @@ export function generateLocalStyleOutfits(
     };
 
     if (wantsOuterwear) {
-      addIf(pickBest(outerwear, usedGlobal, occasion, isCold, isWarm, plan.tone, 6.0));
+      addIf(pickBest(outerwear, usedGlobal, occasion, isCold, isWarm, plan.tone, 6.0, rest));
     }
-    addIf(pickBest(tops, usedGlobal, occasion, isCold, isWarm, plan.tone, 6.5));
-    addIf(pickBest(bottoms, usedGlobal, occasion, isCold, isWarm, plan.tone, 5.0));
-    addIf(pickBest(shoes, usedGlobal, occasion, isCold, isWarm, plan.tone, 4.5));
+    addIf(pickBest(tops, usedGlobal, occasion, isCold, isWarm, plan.tone, 6.5, rest));
+    addIf(pickBest(bottoms, usedGlobal, occasion, isCold, isWarm, plan.tone, 5.0, rest));
+    addIf(pickBest(shoes, usedGlobal, occasion, isCold, isWarm, plan.tone, 4.5, rest));
     if (wantsAccessory) {
-      addIf(pickBest(accessories, usedGlobal, occasion, isCold, isWarm, plan.tone, 4.5));
+      addIf(pickBest(accessories, usedGlobal, occasion, isCold, isWarm, plan.tone, 4.5, rest));
     }
 
     // If this combination duplicates a prior suggestion, swap the top/bottom for the next distinct piece

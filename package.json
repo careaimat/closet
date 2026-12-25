@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "check": "node --experimental-strip-types scripts/verify-logic.ts && node scripts/verify-backend.mjs"
+    "check": "node --experimental-strip-types scripts/verify-logic.ts && node --experimental-strip-types scripts/verify-backend.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.468.0",
