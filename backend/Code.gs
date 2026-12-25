@@ -40,13 +40,18 @@ const SHEET_SCHEMAS = {
     'notes',
     'thumb_file_id',
     'full_file_id',
+    'original_file_id',
     'dominant_hex',
     'dominant_luminance',
     'manual_order',
+    'pinned',
+    'initial_wears',
+    'acquired_on',
     'wear_count',
     'last_worn',
     'archived',
     'is_demo',
+    'deleted_at',
     'created_at',
     'updated_at',
   ],
@@ -61,7 +66,7 @@ const SHEET_SCHEMAS = {
     'created_at',
     'updated_at',
   ],
-  WearLogs: ['id', 'item_id', 'outfit_id', 'worn_at', 'note'],
+  WearLogs: ['id', 'item_id', 'outfit_id', 'worn_at', 'worn_on', 'note'],
   StyleRequests: [
     'id',
     'prompt',
@@ -93,8 +98,24 @@ const SHEET_SCHEMAS = {
   Preferences: ['key', 'value', 'updated_at'],
 };
 
+const NON_TEXT_COLUMNS = [
+  'dominant_luminance',
+  'manual_order',
+  'pinned',
+  'initial_wears',
+  'wear_count',
+  'archived',
+  'is_demo',
+  'price',
+  'original_price',
+];
+
+const SCHEMA_VERSION = '3';
+const MAX_WEEKLY_BACKUPS = 8;
+
 const SESSION_TTL_SECONDS = 90 * 24 * 60 * 60; // 90 days
 const MAX_BATCH_IMAGES = 12;
+const MAX_UNLOCK_FAILURES = 10;
 
 /**
  * Run once manually from the Apps Script editor to bootstrap all 6 Sheet tabs,
@@ -122,7 +143,7 @@ function doGet() {
   return jsonOut_({
     ok: true,
     service: 'pjs-closet',
-    version: '2.0.0',
+    version: '3.0.0',
     timestamp: new Date().toISOString(),
   });
 }
@@ -136,8 +157,6 @@ function doPost(e) {
     if (!action) {
       return jsonOut_({ ok: false, error: 'Missing action' });
     }
-
-    ensureSchema_();
 
     // Unauthenticated entrypoints (exchange credentials for signed session token)
     if (action === 'auth.unlock') {
@@ -246,8 +265,15 @@ function handleUnlock_(body) {
       error: 'APP_PASSPHRASE is not configured in Apps Script properties',
     });
   }
+  // This URL is reachable by anyone, so cap guesses across all callers.
+  const cache = CacheService.getScriptCache();
+  const failures = Number(cache.get('unlock_failures') || 0);
+  if (failures >= MAX_UNLOCK_FAILURES) {
+    return jsonOut_({ ok: false, error: 'Too many attempts. Try again in 15 minutes.' });
+  }
   const provided = String(body.passphrase || '');
   if (!timingSafeEqual_(provided, expected)) {
+    cache.put('unlock_failures', String(failures + 1), 15 * 60);
     Utilities.sleep(350);
     return jsonOut_({ ok: false, error: 'Invalid passphrase', code: 'UNAUTHORIZED' });
   }
@@ -426,14 +452,18 @@ function bytesToHex_(bytes) {
 /* ─────────────────────────── Bootstrap & Images ─────────────────────────── */
 
 function handleBootstrap_() {
-  const items = readTable_('Items').map(rowToGarment_);
+  const items = readTable_('Items')
+    .filter(function (r) { return !r.deleted_at; })
+    .map(rowToGarment_);
   const outfits = readTable_('Outfits').map(rowToOutfit_);
   const wearLogs = readTable_('WearLogs').map(function (r) {
+    const wornAt = isoText_(r.worn_at);
     return {
       id: String(r.id || ''),
       itemId: String(r.item_id || ''),
       outfitId: r.outfit_id ? String(r.outfit_id) : undefined,
-      wornAt: String(r.worn_at || ''),
+      wornAt: wornAt,
+      wornOn: String(r.worn_on || (wornAt ? wornAt.slice(0, 10) : '')),
       note: r.note ? String(r.note) : undefined,
     };
   });
@@ -452,6 +482,7 @@ function handleBootstrap_() {
     outfitsCount: outfits.length,
     acquisitionsCount: acquisitionsCount,
     preferences: readPreferences_(),
+    schemaVersion: SCHEMA_VERSION,
     serverTime: new Date().toISOString(),
   };
 }
@@ -478,18 +509,19 @@ function getImageFolder_() {
   return created;
 }
 
-function saveWebpToDrive_(filename, base64Data, existingFileId) {
+function saveWebpToDrive_(filename, base64Data, existingFileId, mimeType) {
   if (existingFileId) {
     try {
       const old = DriveApp.getFileById(existingFileId);
-      old.setTrashed(true);
+      // fileId can come from the caller: never touch files outside the closet folder
+      if (isFileOwnedInClosetFolder_(old)) old.setTrashed(true);
     } catch (e) {
       // Ignore missing previous file
     }
   }
   const cleanB64 = String(base64Data).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
   const bytes = Utilities.base64Decode(cleanB64);
-  const blob = Utilities.newBlob(bytes, 'image/webp', filename);
+  const blob = Utilities.newBlob(bytes, mimeType || 'image/webp', filename);
   const file = getImageFolder_().createFile(blob);
   // Strictly private to owner account (never public link)
   return file.getId();
@@ -561,12 +593,18 @@ function handleItemUpsert_(body) {
 
     let thumbFileId = String(item.thumbFileId || existing.thumb_file_id || '');
     let fullFileId = String(item.fullFileId || existing.full_file_id || '');
+    let originalFileId = String(item.originalFileId || existing.original_file_id || '');
 
     if (body.thumbBase64) {
       thumbFileId = saveWebpToDrive_(slug + '-thumb.webp', body.thumbBase64, thumbFileId);
     }
     if (body.fullBase64) {
       fullFileId = saveWebpToDrive_(slug + '-full.webp', body.fullBase64, fullFileId);
+    }
+    if (body.originalBase64) {
+      const ext = String(body.originalExt || 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg';
+      const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+      originalFileId = saveWebpToDrive_(slug + '-original.' + ext, body.originalBase64, originalFileId, mime);
     }
 
     const rowObj = {
@@ -590,6 +628,7 @@ function handleItemUpsert_(body) {
       notes: String(item.notes !== undefined ? item.notes : existing.notes || ''),
       thumb_file_id: thumbFileId,
       full_file_id: fullFileId,
+      original_file_id: originalFileId,
       dominant_hex: String(item.dominantHex || existing.dominant_hex || '#808080'),
       dominant_luminance:
         item.dominantLuminance !== undefined
@@ -603,6 +642,20 @@ function handleItemUpsert_(body) {
             : existing.manual_order !== undefined
               ? existing.manual_order
               : '',
+      pinned:
+        item.pinned !== undefined
+          ? Boolean(item.pinned)
+          : existing.pinned === true || String(existing.pinned) === 'true',
+      initial_wears:
+        item.initialWears !== undefined
+          ? Number(item.initialWears)
+          : Number(existing.initial_wears || 0),
+      acquired_on:
+        item.acquiredOn !== undefined
+          ? item.acquiredOn || ''
+          : existing.acquired_on
+            ? isoText_(existing.acquired_on).slice(0, 10)
+            : '',
       wear_count:
         item.wearCount !== undefined ? Number(item.wearCount) : Number(existing.wear_count || 0),
       last_worn:
@@ -617,16 +670,18 @@ function handleItemUpsert_(body) {
           : String(existing.archived) === 'true',
       is_demo:
         item.isDemo !== undefined ? Boolean(item.isDemo) : String(existing.is_demo) === 'true',
+      deleted_at:
+        item.deletedAt !== undefined
+          ? item.deletedAt || ''
+          : existing.deleted_at
+            ? String(existing.deleted_at)
+            : '',
       created_at: existing.created_at ? String(existing.created_at) : String(item.createdAt || now),
       updated_at: now,
     };
 
     const rowValues = headers.map(function (h) { return rowObj[h]; });
-    if (found) {
-      sheet.getRange(found.rowIndex, 1, 1, headers.length).setValues([rowValues]);
-    } else {
-      sheet.appendRow(rowValues);
-    }
+    writeRows_(sheet, headers, found ? found.rowIndex : sheet.getLastRow() + 1, [rowValues]);
 
     return { ok: true, item: rowToGarment_(rowObj) };
   } finally {
@@ -638,6 +693,10 @@ function handleItemUpdate_(body) {
   const itemId = String(body.itemId || '');
   const patch = body.patch || {};
   if (!itemId) return { ok: false, error: 'Missing itemId' };
+  const found = findRowById_(getSheet_('Items'), SHEET_SCHEMAS.Items, itemId);
+  if (!found) return { ok: true, skipped: true }; // deleted elsewhere: do not resurrect
+  const existing = rowObject_(SHEET_SCHEMAS.Items, found.values);
+  if (existing.deleted_at) return { ok: true, skipped: true }; // soft-deleted
   const merged = Object.assign({}, patch, { id: itemId });
   return handleItemUpsert_({ item: merged });
 }
@@ -690,95 +749,171 @@ function handleItemDelete_(body) {
     const found = findRowById_(sheet, headers, itemId);
     if (!found) return { ok: true, deleted: false };
     const obj = rowObject_(headers, found.values);
-    ['thumb_file_id', 'full_file_id'].forEach(function (k) {
-      if (obj[k]) {
-        try {
-          const f = DriveApp.getFileById(String(obj[k]));
-          if (isFileOwnedInClosetFolder_(f)) f.setTrashed(true);
-        } catch (e) {
-          // Ignore missing file
-        }
-      }
-    });
-    sheet.deleteRow(found.rowIndex);
-    return { ok: true, deleted: true };
+    const now = new Date().toISOString();
+    // Soft-delete preserves outfit & wear-history references cleanly
+    obj.deleted_at = now;
+    obj.archived = true;
+    obj.updated_at = now;
+    writeRows_(sheet, headers, found.rowIndex, [headers.map(function (h) { return obj[h]; })]);
+    return { ok: true, deleted: true, deletedAt: now };
   } finally {
     lock.releaseLock();
   }
 }
 
-/* ─────────────────────────── Wear Logs (Idempotent) ─────────────────────────── */
+/* ─────────────────────────── Wear Logs (Idempotent + 1/day + Derived) ─────────────────────────── */
 
 function handleWearLog_(body) {
-  const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
-  try {
-    const logId = String(body.logId || Utilities.getUuid());
-    const itemId = String(body.itemId || '');
-    const outfitId = body.outfitId ? String(body.outfitId) : '';
-    const wornAt = String(body.wornAt || new Date().toISOString());
-    const note = String(body.note || '');
-    if (!itemId) return { ok: false, error: 'Missing itemId' };
-
-    const logSheet = getSheet_('WearLogs');
-    const existingLog = findRowById_(logSheet, SHEET_SCHEMAS.WearLogs, logId);
-    if (existingLog) {
-      return { ok: true, deduplicated: true, logId: logId };
-    }
-
-    logSheet.appendRow([logId, itemId, outfitId, wornAt, note]);
-
-    const itemSheet = getSheet_('Items');
-    const headers = SHEET_SCHEMAS.Items;
-    const found = findRowById_(itemSheet, headers, itemId);
-    if (found) {
-      const wearCol = headers.indexOf('wear_count') + 1;
-      const lastCol = headers.indexOf('last_worn') + 1;
-      const updCol = headers.indexOf('updated_at') + 1;
-      const nextCount = Number(found.values[headers.indexOf('wear_count')] || 0) + 1;
-      itemSheet.getRange(found.rowIndex, wearCol).setValue(nextCount);
-      itemSheet.getRange(found.rowIndex, lastCol).setValue(wornAt);
-      itemSheet.getRange(found.rowIndex, updCol).setValue(new Date().toISOString());
-    }
-
-    return { ok: true, logId: logId };
-  } finally {
-    lock.releaseLock();
-  }
+  const itemId = String(body.itemId || '');
+  if (!itemId) return { ok: false, error: 'Missing itemId' };
+  const logId = String(body.logId || Utilities.getUuid());
+  const wornAt = String(body.wornAt || new Date().toISOString());
+  const wornOn = String(body.wornOn || wornAt.slice(0, 10));
+  const res = applyWear_(
+    [{ logId: logId, itemId: itemId }],
+    body.outfitId ? String(body.outfitId) : '',
+    wornAt,
+    String(body.note || ''),
+    wornOn,
+  );
+  return res.added ? { ok: true, logId: logId, wornOn: wornOn } : { ok: true, deduplicated: true, logId: logId, wornOn: wornOn };
 }
 
 function handleWearUndo_(body) {
+  if (!body.logId || !body.itemId) return { ok: false, error: 'Missing logId or itemId' };
+  undoWear_([body], '', '');
+  return { ok: true };
+}
+
+/**
+ * Appends wear logs (at most once per item per local calendar day wornOn), and
+ * derives wear_count = initial_wears + logCount and last_worn = max(worn_on).
+ */
+function applyWear_(entries, outfitId, wornAt, note, wornOn) {
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
   try {
-    const logId = String(body.logId || '');
-    const itemId = String(body.itemId || '');
-    if (!logId || !itemId) return { ok: false, error: 'Missing logId or itemId' };
+    const day = String(wornOn || wornAt.slice(0, 10));
+    const existingLogs = readTable_('WearLogs');
+    const knownLogIds = {};
+    const wornOnDay = {};
+    existingLogs.forEach(function (r) {
+      knownLogIds[String(r.id)] = true;
+      const rDay = String(r.worn_on || isoText_(r.worn_at).slice(0, 10));
+      if (rDay) wornOnDay[String(r.item_id) + '|' + rDay] = true;
+    });
+    const fresh = entries.filter(function (e) {
+      const itemId = String(e.itemId || '');
+      const logId = String(e.logId || '');
+      return itemId && logId && !knownLogIds[logId] && !wornOnDay[itemId + '|' + day];
+    });
+    if (!fresh.length) return { added: 0 };
 
+    const outfit = outfitId
+      ? findRowById_(getSheet_('Outfits'), SHEET_SCHEMAS.Outfits, outfitId)
+      : null;
+    const label = note || (outfit ? String(rowObject_(SHEET_SCHEMAS.Outfits, outfit.values).name || '') : '');
     const logSheet = getSheet_('WearLogs');
-    const foundLog = findRowById_(logSheet, SHEET_SCHEMAS.WearLogs, logId);
-    if (foundLog) {
-      logSheet.deleteRow(foundLog.rowIndex);
+    writeRows_(
+      logSheet,
+      SHEET_SCHEMAS.WearLogs,
+      logSheet.getLastRow() + 1,
+      fresh.map(function (e) {
+        return [String(e.logId), String(e.itemId), outfitId, wornAt, day, label];
+      }),
+    );
+    const allLogs = readTable_('WearLogs');
+    const wornIds = fresh.map(function (e) { return String(e.itemId); });
+    recomputeItemCounters_(wornIds, allLogs);
+    if (outfit) {
+      bumpCounters_('Outfits', [outfitId], 1, function (row) {
+        return laterIso_(row.last_worn, day);
+      });
     }
-
-    const itemSheet = getSheet_('Items');
-    const headers = SHEET_SCHEMAS.Items;
-    const found = findRowById_(itemSheet, headers, itemId);
-    if (found) {
-      const wearCol = headers.indexOf('wear_count') + 1;
-      const lastCol = headers.indexOf('last_worn') + 1;
-      const updCol = headers.indexOf('updated_at') + 1;
-      const prevCount = Number(body.previousWearCount || 0);
-      const prevLast = body.previousLastWorn ? String(body.previousLastWorn) : '';
-      itemSheet.getRange(found.rowIndex, wearCol).setValue(prevCount);
-      itemSheet.getRange(found.rowIndex, lastCol).setValue(prevLast);
-      itemSheet.getRange(found.rowIndex, updCol).setValue(new Date().toISOString());
-    }
-
-    return { ok: true };
+    return { added: fresh.length };
   } finally {
     lock.releaseLock();
   }
+}
+
+/**
+ * Removes wear logs by id and recomputes derived counters from remaining logs.
+ */
+function undoWear_(entries, outfitId, previousOutfitLastWorn) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const logSheet = getSheet_('WearLogs');
+    const removed = [];
+    entries.forEach(function (e) {
+      const found = findRowById_(logSheet, SHEET_SCHEMAS.WearLogs, String(e.logId || ''));
+      if (!found) return;
+      logSheet.deleteRow(found.rowIndex);
+      removed.push(e);
+    });
+    if (!removed.length) return;
+
+    const logs = readTable_('WearLogs');
+    const fallback = {};
+    removed.forEach(function (e) { fallback[String(e.itemId)] = e.previousLastWorn || ''; });
+    recomputeItemCounters_(Object.keys(fallback), logs, fallback);
+    if (outfitId) {
+      bumpCounters_('Outfits', [outfitId], -1, function (row) {
+        return latestWornAt_(logs, 'outfit_id', String(row.id)) || previousOutfitLastWorn || '';
+      });
+    }
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function recomputeItemCounters_(ids, allLogs, fallbacks) {
+  const sheet = getSheet_('Items');
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return;
+  const headers = SHEET_SCHEMAS.Items;
+  const rows = sheet.getRange(2, 1, lastRow - 1, headers.length).getValues();
+  const now = new Date().toISOString();
+  const logByItem = {};
+  allLogs.forEach(function (l) {
+    const k = String(l.item_id || '');
+    if (!logByItem[k]) logByItem[k] = [];
+    logByItem[k].push(l);
+  });
+
+  rows.forEach(function (values, i) {
+    const id = String(values[0]);
+    if (ids.indexOf(id) === -1) return;
+    const row = rowObject_(headers, values);
+    const itemLogs = logByItem[id] || [];
+    const base = Number(row.initial_wears || 0);
+    row.wear_count = base + itemLogs.length;
+    const latest = itemLogs.reduce(function (max, l) {
+      const d = String(l.worn_on || isoText_(l.worn_at));
+      return d > max ? d : max;
+    }, '');
+    row.last_worn = latest || (fallbacks && fallbacks[id]) || '';
+    row.updated_at = now;
+    writeRows_(sheet, headers, i + 2, [headers.map(function (h) { return row[h]; })]);
+  });
+}
+
+/** Adjusts wear_count by delta and sets last_worn on the given rows of Items or Outfits. */
+function bumpCounters_(tab, ids, delta, nextLastWorn) {
+  const sheet = getSheet_(tab);
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return;
+  const headers = SHEET_SCHEMAS[tab];
+  const rows = sheet.getRange(2, 1, lastRow - 1, headers.length).getValues();
+  const now = new Date().toISOString();
+  rows.forEach(function (values, i) {
+    if (ids.indexOf(String(values[0])) === -1) return;
+    const row = rowObject_(headers, values);
+    row.wear_count = Math.max(0, Number(row.wear_count || 0) + delta);
+    row.last_worn = nextLastWorn(row);
+    row.updated_at = now;
+    writeRows_(sheet, headers, i + 2, [headers.map(function (h) { return row[h]; })]);
+  });
 }
 
 /* ─────────────────────────── Outfits & Style Requests ─────────────────────────── */
@@ -801,18 +936,15 @@ function handleOutfitUpsert_(body) {
       notes: String(o.notes !== undefined ? o.notes : existing.notes || ''),
       items_json: JSON.stringify(Array.isArray(o.itemIds) ? o.itemIds : parseJson_(existing.items_json, [])),
       canvas_json: JSON.stringify(Array.isArray(o.canvas) ? o.canvas : parseJson_(existing.canvas_json, [])),
-      wear_count: o.wearCount !== undefined ? Number(o.wearCount) : Number(existing.wear_count || 0),
-      last_worn: o.lastWorn !== undefined ? o.lastWorn || '' : existing.last_worn ? String(existing.last_worn) : '',
+      // Counters on an existing look only move through outfit.wear / outfit.wearUndo
+      wear_count: Number((found ? existing.wear_count : o.wearCount) || 0),
+      last_worn: String((found ? existing.last_worn : o.lastWorn) || ''),
       created_at: existing.created_at ? String(existing.created_at) : String(o.createdAt || now),
       updated_at: now,
     };
 
     const values = headers.map(function (h) { return obj[h]; });
-    if (found) {
-      sheet.getRange(found.rowIndex, 1, 1, headers.length).setValues([values]);
-    } else {
-      sheet.appendRow(values);
-    }
+    writeRows_(sheet, headers, found ? found.rowIndex : sheet.getLastRow() + 1, [values]);
     return { ok: true, outfit: rowToOutfit_(obj) };
   } finally {
     lock.releaseLock();
@@ -835,91 +967,24 @@ function handleOutfitDelete_(body) {
 }
 
 function handleOutfitWear_(body) {
-  const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
-  try {
-    const outfitId = String(body.outfitId || '');
-    const wornAt = String(body.wornAt || new Date().toISOString());
-    const entries = Array.isArray(body.entries) ? body.entries : [];
-    const outfitSheet = getSheet_('Outfits');
-    const oHeaders = SHEET_SCHEMAS.Outfits;
-    const foundOutfit = findRowById_(outfitSheet, oHeaders, outfitId);
-    const outfitName = foundOutfit ? String(foundOutfit.values[oHeaders.indexOf('name')] || '') : '';
-
-    const logSheet = getSheet_('WearLogs');
-    const itemSheet = getSheet_('Items');
-    const iHeaders = SHEET_SCHEMAS.Items;
-    let addedAny = false;
-
-    for (let i = 0; i < entries.length; i++) {
-      const logId = String(entries[i].logId || Utilities.getUuid());
-      const itemId = String(entries[i].itemId || '');
-      if (!itemId) continue;
-      if (findRowById_(logSheet, SHEET_SCHEMAS.WearLogs, logId)) continue;
-      logSheet.appendRow([logId, itemId, outfitId, wornAt, outfitName]);
-      addedAny = true;
-      const foundItem = findRowById_(itemSheet, iHeaders, itemId);
-      if (foundItem) {
-        const wcCol = iHeaders.indexOf('wear_count') + 1;
-        const lwCol = iHeaders.indexOf('last_worn') + 1;
-        const uCol = iHeaders.indexOf('updated_at') + 1;
-        itemSheet.getRange(foundItem.rowIndex, wcCol).setValue(Number(foundItem.values[wcCol - 1] || 0) + 1);
-        itemSheet.getRange(foundItem.rowIndex, lwCol).setValue(wornAt);
-        itemSheet.getRange(foundItem.rowIndex, uCol).setValue(new Date().toISOString());
-      }
-    }
-
-    if (foundOutfit && addedAny) {
-      const owcCol = oHeaders.indexOf('wear_count') + 1;
-      const olwCol = oHeaders.indexOf('last_worn') + 1;
-      const ouCol = oHeaders.indexOf('updated_at') + 1;
-      outfitSheet.getRange(foundOutfit.rowIndex, owcCol).setValue(Number(foundOutfit.values[owcCol - 1] || 0) + 1);
-      outfitSheet.getRange(foundOutfit.rowIndex, olwCol).setValue(wornAt);
-      outfitSheet.getRange(foundOutfit.rowIndex, ouCol).setValue(new Date().toISOString());
-    }
-
-    return { ok: true };
-  } finally {
-    lock.releaseLock();
-  }
+  const wornAt = String(body.wornAt || new Date().toISOString());
+  applyWear_(
+    Array.isArray(body.entries) ? body.entries : [],
+    String(body.outfitId || ''),
+    wornAt,
+    '',
+    String(body.wornOn || wornAt.slice(0, 10)),
+  );
+  return { ok: true };
 }
 
 function handleOutfitWearUndo_(body) {
-  const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
-  try {
-    const outfitId = String(body.outfitId || '');
-    const entries = Array.isArray(body.entries) ? body.entries : [];
-    const logSheet = getSheet_('WearLogs');
-    const itemSheet = getSheet_('Items');
-    const iHeaders = SHEET_SCHEMAS.Items;
-    const now = new Date().toISOString();
-
-    for (let i = 0; i < entries.length; i++) {
-      const e = entries[i];
-      const foundLog = findRowById_(logSheet, SHEET_SCHEMAS.WearLogs, String(e.logId || ''));
-      if (foundLog) logSheet.deleteRow(foundLog.rowIndex);
-      const foundItem = findRowById_(itemSheet, iHeaders, String(e.itemId || ''));
-      if (foundItem) {
-        itemSheet.getRange(foundItem.rowIndex, iHeaders.indexOf('wear_count') + 1).setValue(Number(e.previousWearCount || 0));
-        itemSheet.getRange(foundItem.rowIndex, iHeaders.indexOf('last_worn') + 1).setValue(e.previousLastWorn || '');
-        itemSheet.getRange(foundItem.rowIndex, iHeaders.indexOf('updated_at') + 1).setValue(now);
-      }
-    }
-
-    const outfitSheet = getSheet_('Outfits');
-    const oHeaders = SHEET_SCHEMAS.Outfits;
-    const foundOutfit = findRowById_(outfitSheet, oHeaders, outfitId);
-    if (foundOutfit) {
-      outfitSheet.getRange(foundOutfit.rowIndex, oHeaders.indexOf('wear_count') + 1).setValue(Number(body.previousOutfitWearCount || 0));
-      outfitSheet.getRange(foundOutfit.rowIndex, oHeaders.indexOf('last_worn') + 1).setValue(body.previousOutfitLastWorn || '');
-      outfitSheet.getRange(foundOutfit.rowIndex, oHeaders.indexOf('updated_at') + 1).setValue(now);
-    }
-
-    return { ok: true };
-  } finally {
-    lock.releaseLock();
-  }
+  undoWear_(
+    Array.isArray(body.entries) ? body.entries : [],
+    String(body.outfitId || ''),
+    body.previousOutfitLastWorn,
+  );
+  return { ok: true };
 }
 
 function handleStyleList_() {
@@ -931,67 +996,76 @@ function handleStyleList_() {
 }
 
 function handleStyleCreate_(body) {
+  const prompt = String(body.prompt || '').trim();
+  if (!prompt) return { ok: false, error: 'Missing style prompt' };
+  const weather = body.weather || null;
+  const now = new Date().toISOString();
+  const id = String(body.id || Utilities.getUuid());
+
+  // A retried request returns the first answer instead of paying for a second one
+  const prior = findRowById_(getSheet_('StyleRequests'), SHEET_SCHEMAS.StyleRequests, id);
+  if (prior) {
+    return {
+      ok: true,
+      request: rowToStyleRequest_(rowObject_(SHEET_SCHEMAS.StyleRequests, prior.values)),
+    };
+  }
+
+  let status = 'pending';
+  let outfits = [];
+  let answeredAt = '';
+
+  // Optional 24/7 instant mode if AI_API_KEY is configured (unless user chooses Antigravity queue)
+  const props = PropertiesService.getScriptProperties();
+  const apiKey = props.getProperty('AI_API_KEY') || '';
+  const skipAi = body.skipAi === true;
+  if (apiKey && !skipAi) {
+    try {
+      const provider = String(props.getProperty('AI_PROVIDER') || 'gemini').toLowerCase();
+      const modelOverride = String(props.getProperty('AI_MODEL') || '').trim();
+      const activeItems = readTable_('Items')
+        .map(rowToGarment_)
+        .filter(function (g) { return !g.archived; });
+      const categoryById = {};
+      activeItems.forEach(function (g) { categoryById[g.id] = g.category; });
+      const aiOutfits = callOptionalAiStylist_(
+        provider,
+        apiKey,
+        prompt,
+        weather,
+        activeItems,
+        modelOverride,
+      );
+      if (Array.isArray(aiOutfits) && aiOutfits.length > 0) {
+        outfits = aiOutfits
+          .slice(0, 3)
+          .map(function (o) {
+            return {
+              title: String(o.title || 'Curated look'),
+              itemIds: (Array.isArray(o.itemIds) ? o.itemIds : []).filter(function (id) {
+                return Object.prototype.hasOwnProperty.call(categoryById, String(id));
+              }),
+              reason: String(o.reason || ''),
+            };
+          })
+          .filter(function (o) { return isWearableLook_(o.itemIds, categoryById); });
+        if (outfits.length > 0) {
+          status = 'done';
+          answeredAt = new Date().toISOString();
+        }
+      }
+    } catch (e) {
+      // Leave row pending for Antigravity queue if external AI call fails
+    }
+  }
+
+  // Lock only for the write: the AI call above can take many seconds, and holding the
+  // script lock through it would make every wear or edit time out meanwhile.
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
   try {
-    const prompt = String(body.prompt || '').trim();
-    if (!prompt) return { ok: false, error: 'Missing style prompt' };
-    const weather = body.weather || null;
-    const now = new Date().toISOString();
-    const id = String(body.id || Utilities.getUuid());
-
-    let status = 'pending';
-    let outfits = [];
-    let answeredAt = '';
-
-    // Optional 24/7 instant mode if AI_API_KEY is configured (unless user chooses Antigravity queue)
-    const props = PropertiesService.getScriptProperties();
-    const apiKey = props.getProperty('AI_API_KEY') || '';
-    const skipAi = body.skipAi === true;
-    if (apiKey && !skipAi) {
-      try {
-        const provider = String(props.getProperty('AI_PROVIDER') || 'gemini').toLowerCase();
-        const modelOverride = String(props.getProperty('AI_MODEL') || '').trim();
-        const activeItems = readTable_('Items')
-          .map(rowToGarment_)
-          .filter(function (g) { return !g.archived; });
-        const validIds = {};
-        for (let i = 0; i < activeItems.length; i++) {
-          validIds[activeItems[i].id] = true;
-        }
-        const aiOutfits = callOptionalAiStylist_(
-          provider,
-          apiKey,
-          prompt,
-          weather,
-          activeItems,
-          modelOverride,
-        );
-        if (Array.isArray(aiOutfits) && aiOutfits.length > 0) {
-          outfits = aiOutfits
-            .slice(0, 3)
-            .map(function (o) {
-              return {
-                title: String(o.title || 'Curated look'),
-                itemIds: (Array.isArray(o.itemIds) ? o.itemIds : []).filter(function (id) {
-                  return validIds[String(id)];
-                }),
-                reason: String(o.reason || ''),
-              };
-            })
-            .filter(function (o) { return o.itemIds.length > 0; });
-          if (outfits.length > 0) {
-            status = 'done';
-            answeredAt = new Date().toISOString();
-          }
-        }
-      } catch (e) {
-        // Leave row pending for Antigravity queue if external AI call fails
-      }
-    }
-
     const sheet = getSheet_('StyleRequests');
-    sheet.appendRow([
+    writeRows_(sheet, SHEET_SCHEMAS.StyleRequests, sheet.getLastRow() + 1, [[
       id,
       prompt,
       weather ? JSON.stringify(weather) : '',
@@ -999,23 +1073,42 @@ function handleStyleCreate_(body) {
       JSON.stringify(outfits),
       now,
       answeredAt,
-    ]);
-
-    return {
-      ok: true,
-      request: {
-        id: id,
-        prompt: prompt,
-        weather: weather,
-        status: status,
-        outfits: outfits,
-        createdAt: now,
-        answeredAt: answeredAt || null,
-      },
-    };
+    ]]);
   } finally {
     lock.releaseLock();
   }
+
+  return {
+    ok: true,
+    request: {
+      id: id,
+      prompt: prompt,
+      weather: weather,
+      status: status,
+      outfits: outfits,
+      createdAt: now,
+      answeredAt: answeredAt || null,
+    },
+  };
+}
+
+/**
+ * A look needs a top, one bottom and one pair of shoes. A category the closet has
+ * nothing in is not required, so a half-filled closet still gets answers.
+ */
+function isWearableLook_(itemIds, categoryById) {
+  const n = {};
+  itemIds.forEach(function (id) {
+    const c = categoryById[String(id)];
+    n[c] = (n[c] || 0) + 1;
+  });
+  const owned = {};
+  Object.keys(categoryById).forEach(function (id) { owned[categoryById[id]] = true; });
+  return (
+    (n.Tops >= 1 || !owned.Tops) &&
+    (n.Bottoms === 1 || !owned.Bottoms) &&
+    (n.Shoes === 1 || !owned.Shoes)
+  );
 }
 
 function handleStyleAnswer_(body) {
@@ -1086,16 +1179,16 @@ function callOptionalAiStylist_(provider, apiKey, prompt, weather, activeItems, 
     return JSON.parse(text.replace(/```json|```/g, '').trim());
   }
 
-  // Default: Gemini 2.5 Flash (free tier supported via Google AI Studio; override via AI_MODEL)
-  const geminiModel = modelOverride || 'gemini-2.5-flash';
+  // Default: Gemini 3.5 Flash-Lite (gemini-2.5-flash retired Dec 1, 2026; override via AI_MODEL)
+  const geminiModel = modelOverride || 'gemini-3.5-flash-lite';
   const url =
     'https://generativelanguage.googleapis.com/v1beta/models/' +
     encodeURIComponent(geminiModel) +
-    ':generateContent?key=' +
-    encodeURIComponent(apiKey);
+    ':generateContent';
   const res = UrlFetchApp.fetch(url, {
     method: 'post',
     contentType: 'application/json',
+    headers: { 'x-goog-api-key': apiKey }, // header, not URL, so it never lands in an error message
     payload: JSON.stringify({
       contents: [{ parts: [{ text: sysPrompt + '\n\n' + userMsg }] }],
       generationConfig: { responseMimeType: 'application/json', temperature: 0.6 },
@@ -1153,11 +1246,7 @@ function handleAcquisitionsUpsert_(body) {
     };
 
     const values = headers.map(function (h) { return obj[h]; });
-    if (found) {
-      sheet.getRange(found.rowIndex, 1, 1, headers.length).setValues([values]);
-    } else {
-      sheet.appendRow(values);
-    }
+    writeRows_(sheet, headers, found ? found.rowIndex : sheet.getLastRow() + 1, [values]);
     return { ok: true, acquisition: rowToAcquisition_(obj) };
   } finally {
     lock.releaseLock();
@@ -1201,7 +1290,7 @@ function handlePreferencesSet_(body) {
         }
       }
     }
-    sheet.appendRow([key, valueStr, now]);
+    writeRows_(sheet, SHEET_SCHEMAS.Preferences, lastRow + 1, [[key, valueStr, now]]);
     return { ok: true, key: key, value: body.value };
   } finally {
     lock.releaseLock();
@@ -1222,13 +1311,75 @@ function ensureSchema_() {
     } else if (sheet.getLastRow() === 0) {
       sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
       sheet.setFrozenRows(1);
+    } else {
+      // Non-destructively append any new schema columns on existing sheets
+      const existingWidth = sheet.getLastColumn ? sheet.getLastColumn() : headers.length;
+      const existingHeaders = sheet
+        .getRange(1, 1, 1, Math.max(1, existingWidth))
+        .getValues()[0]
+        .map(function (h) { return String(h).trim(); });
+      const missing = headers.filter(function (h) { return existingHeaders.indexOf(h) === -1; });
+      if (missing.length > 0) {
+        const startCol = existingHeaders.length + 1;
+        sheet.getRange(1, startCol, 1, missing.length).setValues([missing]);
+      }
     }
   });
+  try {
+    handlePreferencesSet_({ key: 'schema_version', value: SCHEMA_VERSION });
+  } catch (e) {
+    // Non-fatal during initial bootstrap
+  }
+}
+
+/**
+ * Installs a weekly automatic Google Sheet backup trigger (keeps last 8 copies).
+ * Run once manually from the Apps Script editor if you want automatic backups.
+ */
+function setupWeeklyBackup() {
+  const triggers = ScriptApp.getProjectTriggers();
+  const exists = triggers.some(function (t) { return t.getHandlerFunction() === 'runWeeklyBackup'; });
+  if (!exists) {
+    ScriptApp.newTrigger('runWeeklyBackup')
+      .timeBased()
+      .onWeekDay(ScriptApp.WeekDay.SUNDAY)
+      .atHour(3)
+      .create();
+  }
+  Logger.log('Weekly backup trigger ready (keeps latest ' + MAX_WEEKLY_BACKUPS + ' copies).');
+}
+
+/** Copies the active Spreadsheet into private Drive folder "PJ's Closet Backups". */
+function runWeeklyBackup() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const matches = DriveApp.getFoldersByName("PJ's Closet Backups");
+  const folder = matches.hasNext() ? matches.next() : DriveApp.createFolder("PJ's Closet Backups");
+  const stamp = new Date().toISOString().slice(0, 10);
+  const copyFile = DriveApp.getFileById(ss.getId()).makeCopy("PJ's Closet Backup " + stamp, folder);
+
+  const backups = [];
+  const iter = folder.getFiles();
+  while (iter.hasNext()) {
+    const f = iter.next();
+    if (!f.isTrashed()) backups.push(f);
+  }
+  backups.sort(function (a, b) {
+    return b.getDateCreated().getTime() - a.getDateCreated().getTime();
+  });
+  for (let i = MAX_WEEKLY_BACKUPS; i < backups.length; i++) {
+    backups[i].setTrashed(true);
+  }
+  return copyFile.getId();
 }
 
 function getSheet_(name) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName(name);
+  let sheet = ss.getSheetByName(name);
+  if (!sheet) {
+    // Bootstrap lazily instead of re-checking all six tabs on every request
+    ensureSchema_();
+    sheet = ss.getSheetByName(name);
+  }
   if (!sheet) throw new Error('Sheet tab missing: ' + name);
   return sheet;
 }
@@ -1242,6 +1393,42 @@ function readTable_(name) {
   return rows
     .filter(function (r) { return r[0] !== '' && r[0] !== null; })
     .map(function (r) { return rowObject_(headers, r); });
+}
+
+/**
+ * Writes whole rows with text columns forced to plain text, so Sheets cannot turn
+ * a size like "10-12" into a date, "032" into 32, or a note starting with "=" into a formula.
+ */
+function writeRows_(sheet, headers, rowIndex, rows) {
+  if (!rows.length) return;
+  const missing = rowIndex + rows.length - 1 - sheet.getMaxRows();
+  if (missing > 0) sheet.insertRowsAfter(sheet.getMaxRows(), missing + 50);
+  const formats = headers.map(function (h) {
+    return NON_TEXT_COLUMNS.indexOf(h) === -1 ? '@' : 'General';
+  });
+  sheet
+    .getRange(rowIndex, 1, rows.length, headers.length)
+    .setNumberFormats(rows.map(function () { return formats; }))
+    .setValues(rows);
+}
+
+/** Older rows may hold real Date cells where Sheets coerced the text. */
+function isoText_(v) {
+  if (Object.prototype.toString.call(v) === '[object Date]') return v.toISOString();
+  return v ? String(v) : '';
+}
+
+function laterIso_(a, b) {
+  const x = isoText_(a);
+  const y = isoText_(b);
+  return x > y ? x : y;
+}
+
+/** Latest worn_at among log rows where `column` equals `id`, or '' if none remain. */
+function latestWornAt_(logRows, column, id) {
+  return logRows.reduce(function (max, r) {
+    return String(r[column]) === id ? laterIso_(max, r.worn_at) : max;
+  }, '');
 }
 
 function rowObject_(headers, values) {
@@ -1268,6 +1455,7 @@ function findRowById_(sheet, headers, id) {
 function rowToGarment_(r) {
   const thumbFileId = r.thumb_file_id ? String(r.thumb_file_id) : '';
   const fullFileId = r.full_file_id ? String(r.full_file_id) : '';
+  const originalFileId = r.original_file_id ? String(r.original_file_id) : '';
   const manualRaw = r.manual_order;
   const hasManual = manualRaw !== '' && manualRaw !== null && manualRaw !== undefined;
   return {
@@ -1289,11 +1477,16 @@ function rowToGarment_(r) {
     fullUrl: '',
     thumbFileId: thumbFileId || undefined,
     fullFileId: fullFileId || undefined,
+    originalFileId: originalFileId || undefined,
     dominantHex: String(r.dominant_hex || '#808080'),
     dominantLuminance: Number(r.dominant_luminance || 0.25),
     manualOrder: hasManual ? Number(manualRaw) : undefined,
+    pinned: r.pinned === true || String(r.pinned).toLowerCase() === 'true',
+    initialWears: Number(r.initial_wears || 0),
+    acquiredOn: isoText_(r.acquired_on) ? isoText_(r.acquired_on).slice(0, 10) : null,
+    deletedAt: isoText_(r.deleted_at) || null,
     wearCount: Number(r.wear_count || 0),
-    lastWorn: r.last_worn ? String(r.last_worn) : null,
+    lastWorn: isoText_(r.last_worn) || null,
     archived: r.archived === true || String(r.archived).toLowerCase() === 'true',
     isDemo: r.is_demo === true || String(r.is_demo).toLowerCase() === 'true',
     createdAt: String(r.created_at || ''),
@@ -1309,7 +1502,7 @@ function rowToOutfit_(r) {
     itemIds: parseJson_(r.items_json, []),
     canvas: parseJson_(r.canvas_json, []),
     wearCount: Number(r.wear_count || 0),
-    lastWorn: r.last_worn ? String(r.last_worn) : null,
+    lastWorn: isoText_(r.last_worn) || null,
     createdAt: String(r.created_at || ''),
     updatedAt: String(r.updated_at || ''),
   };

@@ -146,7 +146,8 @@ export async function exportClosetBackupZip(
   state: ClosetState,
   cloudConfig: CloudConfig | null,
   onProgress?: (label: string) => void,
-): Promise<{ filename: string; fileCount: number }> {
+): Promise<{ filename: string; fileCount: number; missingImages: number }> {
+  let missingImages = 0;
   const files: { name: string; data: Uint8Array }[] = [];
 
   const backupPayload = {
@@ -167,13 +168,15 @@ export async function exportClosetBackupZip(
     const g = state.garments[i];
     onProgress?.(`Packing ${i + 1}/${state.garments.length}`);
     const thumbBytes = await resolveImageBytes(g.thumbFileId, g.thumbUrl, cloudConfig);
+    // Slugs are not unique ("navy-tee" twice), so the id keeps files from overwriting each other
+    const base = `images/${g.slug}--${g.id.slice(-8)}`;
     if (thumbBytes) {
-      files.push({ name: `images/${g.slug}-thumb.webp`, data: thumbBytes });
-    }
+      files.push({ name: `${base}-thumb.webp`, data: thumbBytes });
+    } else missingImages++;
     const fullBytes = await resolveImageBytes(g.fullFileId, g.fullUrl, cloudConfig);
     if (fullBytes) {
-      files.push({ name: `images/${g.slug}-full.webp`, data: fullBytes });
-    }
+      files.push({ name: `${base}-full.webp`, data: fullBytes });
+    } else missingImages++;
   }
 
   const zipBytes = buildZipArchive(files);
@@ -189,5 +192,5 @@ export async function exportClosetBackupZip(
   a.remove();
   window.setTimeout(() => URL.revokeObjectURL(dlUrl), 10000);
 
-  return { filename, fileCount: files.length };
+  return { filename, fileCount: files.length, missingImages };
 }

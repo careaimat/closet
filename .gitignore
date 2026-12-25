@@ -10,6 +10,13 @@ data/*.secret.json
 .env.*
 !.env.example
 
+# Real garment photos carry GPS metadata and room backgrounds. The demo photos already
+# tracked in assets/raw stay tracked; anything new there is ignored.
+assets/raw/*
+*.heic
+*.HEIC
+data/*
+
 # Temporary garment ingestion staging
 assets/staging/
 __pycache__/
@@ -18,3 +25,6 @@ __pycache__/
 # OS artifacts
 .DS_Store
 Thumbs.db
+
+# External review artifacts
+Claude outputs/

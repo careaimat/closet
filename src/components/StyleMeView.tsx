@@ -220,19 +220,6 @@ export function StyleMeView({
           )}
 
           {weatherErr && <p className="cloud-error">{weatherErr}</p>}
-
-          {isCloudConnected && (
-            <div>
-              <button
-                type="button"
-                className="piece-text-link"
-                disabled={submitting || garmentMap.size === 0}
-                onClick={(e) => void handleSubmit(e, false, true)}
-              >
-                Queue for Antigravity instead
-              </button>
-            </div>
-          )}
         </form>
       </div>
 
@@ -251,10 +238,10 @@ export function StyleMeView({
           {activeRequest.status === 'pending' ? (
             <div className="pending-queue-card">
               <p className="empty-title" style={{ fontSize: 24, marginBottom: 6 }}>
-                Queued in StyleRequests.
+                Preparing your looks…
               </p>
               <p className="empty-body" style={{ marginBottom: 18 }}>
-                Your prompt is saved in Google Sheets for Antigravity to answer with 3 curated looks (or set an optional AI key in Apps Script for instant 3-second replies).
+                Your request is saved and waiting for a styling reply. Check back shortly, or generate an instant preview now.
               </p>
               <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', justifyContent: 'center' }}>
                 <button
@@ -264,7 +251,7 @@ export function StyleMeView({
                   onClick={() => void onRefreshQueue()}
                 >
                   <RefreshCw size={13} strokeWidth={1.5} />
-                  <span>Check reply</span>
+                  <span>Check again</span>
                 </button>
                 <button
                   type="button"
@@ -278,7 +265,7 @@ export function StyleMeView({
                     );
                   }}
                 >
-                  Preview locally now
+                  Instant preview
                 </button>
               </div>
             </div>

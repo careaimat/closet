@@ -21,7 +21,13 @@ Open **Project Settings (gear icon) → Script Properties** and add:
 | `TELEGRAM_BOT_TOKEN` | Optional | BotFather token for authenticating your Telegram Mini App |
 | `ALLOWED_TELEGRAM_USER_ID` | Optional | Your numeric Telegram user ID (locks the app exclusively to you) |
 
-*(Optional for Phase 3 instant replies: `AI_PROVIDER` and `AI_API_KEY`.)*
+*(Optional for instant 24/7 `"Style me"` replies: `AI_API_KEY` and optional `AI_MODEL`, defaulting to `gemini-3.5-flash-lite` since `gemini-2.5-flash` was retired Dec 1, 2026. Note: free-tier Gemini prompts may be used by Google to improve models outside EEA/UK/Switzerland.)*
+
+### Optional weekly backup trigger
+In the Apps Script editor, select **`setupWeeklyBackup`** and click **Run** once. It saves a weekly Sunday copy of your Google Sheet to a private **`PJ's Closet Backups`** Drive folder and keeps the latest 8 copies automatically.
+
+### Upgrading an existing deployment
+If you already deployed an older `Code.gs`, replace it with the latest file, run **`setupCloset()`** once (it safely appends any new columns without overwriting your rows), and deploy a new Web App version.
 
 ## 3. Deploy as Web App
 1. Click **Deploy → New deployment**.

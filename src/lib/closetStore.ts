@@ -3,10 +3,12 @@ import {
   createDemoSeed,
   createDemoWearLogs,
 } from '../data/demoSeed.ts';
+import { toLocalDateString } from './sorting.ts';
 import type {
   ClosetState,
   Garment,
   Outfit,
+  PendingOperation,
   StyleRequest,
   WearLogEntry,
 } from '../types/closet.ts';
@@ -20,7 +22,7 @@ export function makeId(): string {
   return `id-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function defaultState(): ClosetState {
+export function defaultState(): ClosetState {
   return {
     garments: createDemoSeed(),
     outfits: createDemoOutfits(),
@@ -38,6 +40,12 @@ export function loadClosetState(): ClosetState {
     if (!raw) return defaultState();
     const parsed = JSON.parse(raw) as Partial<ClosetState>;
     if (!Array.isArray(parsed.garments)) return defaultState();
+
+    // blob: URLs die with the page that made them. Drop them; hydrateCachedThumbnails
+    // rebuilds them from IndexedDB on startup, with or without a connection.
+    parsed.garments = parsed.garments.map((g) =>
+      g.thumbUrl?.startsWith('blob:') ? { ...g, thumbUrl: '' } : g,
+    );
 
     // Refresh demo asset luminance/URLs cleanly while preserving user edits
     const freshSeedMap = new Map(createDemoSeed().map((g) => [g.slug, g]));
@@ -96,37 +104,89 @@ export function saveClosetState(state: ClosetState): void {
   }
 }
 
+function logDay(entry: WearLogEntry): string {
+  return entry.wornOn || (entry.wornAt ? entry.wornAt.slice(0, 10) : '');
+}
+
+/** Latest calendar day among logs, or fallback when none remain. */
+function latestWearDay(logs: WearLogEntry[], fallback: string | null): string | null {
+  return (
+    logs.reduce<string | null>((max, l) => {
+      const d = logDay(l);
+      return d && (!max || d > max) ? d : max;
+    }, null) ?? fallback
+  );
+}
+
+export function isLoggedOnDay(
+  wearLogs: WearLogEntry[],
+  itemId: string,
+  wornOn: string = toLocalDateString(),
+): boolean {
+  return wearLogs.some((l) => l.itemId === itemId && logDay(l) === wornOn);
+}
+
+/**
+ * Derives wearCount = initialWears + logCount and lastWorn = latest wornOn
+ * for the specified garments, so counts never drift across devices.
+ */
+function recomputeGarmentWearStats(
+  garments: Garment[],
+  wearLogs: WearLogEntry[],
+  targetIds: Set<string>,
+  fallbacks: Record<string, string | null> = {},
+): Garment[] {
+  const now = new Date().toISOString();
+  return garments.map((g) => {
+    if (!targetIds.has(g.id)) return g;
+    const itemLogs = wearLogs.filter((l) => l.itemId === g.id);
+    const hasInitial = typeof g.initialWears === 'number';
+    const nextCount = hasInitial ? g.initialWears! + itemLogs.length : g.wearCount + 1;
+    const fallback = fallbacks[g.id] !== undefined ? fallbacks[g.id] : g.lastWorn;
+    return {
+      ...g,
+      wearCount: nextCount,
+      lastWorn: latestWearDay(itemLogs, itemLogs.length === 0 && hasInitial ? fallback : null) ?? fallback,
+      updatedAt: now,
+    };
+  });
+}
+
 export function logWearState(
   state: ClosetState,
   itemId: string,
   wornAt: string = new Date().toISOString(),
+  logId: string = makeId(),
+  wornOn: string = toLocalDateString(),
 ): {
   nextState: ClosetState;
   logEntry: WearLogEntry;
   previous: { wearCount: number; lastWorn: string | null };
+  deduplicated?: boolean;
 } | null {
   const target = state.garments.find((g) => g.id === itemId);
   if (!target) return null;
 
   const previous = { wearCount: target.wearCount, lastWorn: target.lastWorn };
-  const logEntry: WearLogEntry = { id: makeId(), itemId, wornAt };
+  // Enforce 1 wear per piece per local calendar day
+  if (isLoggedOnDay(state.wearLogs, itemId, wornOn) || state.wearLogs.some((l) => l.id === logId)) {
+    return {
+      nextState: state,
+      logEntry: { id: logId, itemId, wornAt, wornOn },
+      previous,
+      deduplicated: true,
+    };
+  }
 
-  const garments = state.garments.map((g) =>
-    g.id === itemId
-      ? {
-          ...g,
-          wearCount: g.wearCount + 1,
-          lastWorn: wornAt,
-          updatedAt: new Date().toISOString(),
-        }
-      : g,
-  );
+  const logEntry: WearLogEntry = { id: logId, itemId, wornAt, wornOn };
+  const wearLogs = [logEntry, ...state.wearLogs];
+  const garments = recomputeGarmentWearStats(state.garments, wearLogs, new Set([itemId]));
 
   return {
     nextState: {
       ...state,
       garments,
-      wearLogs: [logEntry, ...state.wearLogs],
+      wearLogs,
       lastSyncedAt: new Date().toISOString(),
     },
     logEntry,
@@ -138,22 +198,42 @@ export function undoWearState(
   state: ClosetState,
   itemId: string,
   logId: string,
-  previous: { wearCount: number; lastWorn: string | null },
+  previous: { lastWorn: string | null },
 ): ClosetState {
+  if (!state.wearLogs.some((l) => l.id === logId)) return state;
+  const wearLogs = state.wearLogs.filter((l) => l.id !== logId);
+  const garments = state.garments.map((g) => {
+    if (g.id !== itemId) return g;
+    const itemLogs = wearLogs.filter((l) => l.itemId === itemId);
+    const wearCount =
+      typeof g.initialWears === 'number'
+        ? g.initialWears + itemLogs.length
+        : Math.max(0, g.wearCount - 1);
+    return {
+      ...g,
+      wearCount,
+      lastWorn: latestWearDay(itemLogs, previous.lastWorn),
+      updatedAt: new Date().toISOString(),
+    };
+  });
   return {
     ...state,
-    garments: state.garments.map((g) =>
-      g.id === itemId
-        ? {
-            ...g,
-            wearCount: previous.wearCount,
-            lastWorn: previous.lastWorn,
-            updatedAt: new Date().toISOString(),
-          }
-        : g,
-    ),
-    wearLogs: state.wearLogs.filter((l) => l.id !== logId),
+    garments,
+    wearLogs,
     lastSyncedAt: new Date().toISOString(),
+  };
+}
+
+export function togglePinGarmentState(
+  state: ClosetState,
+  itemId: string,
+): { nextState: ClosetState; nextPinned: boolean } | null {
+  const target = state.garments.find((g) => g.id === itemId);
+  if (!target) return null;
+  const nextPinned = !target.pinned;
+  return {
+    nextState: updateGarmentState(state, itemId, { pinned: nextPinned }),
+    nextPinned,
   };
 }
 
@@ -243,45 +323,69 @@ export function logOutfitWearState(
   state: ClosetState,
   outfitId: string,
   wornAt: string = new Date().toISOString(),
-): { nextState: ClosetState; undo: OutfitWearUndoPayload } | null {
+  knownEntries?: { logId: string; itemId: string }[],
+  wornOn: string = toLocalDateString(),
+): { nextState: ClosetState; undo: OutfitWearUndoPayload; skippedCount: number } | null {
   const outfit = state.outfits.find((o) => o.id === outfitId);
   if (!outfit) return null;
 
-  const memberIds = [...new Set(outfit.itemIds)];
+  const knownLogIds = new Map(knownEntries?.map((e) => [e.itemId, e.logId]));
+  const memberIds = knownEntries ? [...knownLogIds.keys()] : [...new Set(outfit.itemIds)];
   const garmentMap = new Map(state.garments.map((g) => [g.id, g]));
   const entries: OutfitWearUndoPayload['entries'] = [];
   const newLogs: WearLogEntry[] = [];
+  let skippedCount = 0;
 
   for (const itemId of memberIds) {
     const g = garmentMap.get(itemId);
-    if (!g || g.archived) continue;
-    const logId = makeId();
+    if (!g || (g.archived && !knownEntries)) continue;
+    if (!knownEntries && isLoggedOnDay(state.wearLogs, itemId, wornOn)) {
+      skippedCount++;
+      continue;
+    }
+    const logId = knownLogIds.get(itemId) ?? makeId();
     entries.push({
       logId,
       itemId,
       previousWearCount: g.wearCount,
       previousLastWorn: g.lastWorn,
     });
-    newLogs.push({ id: logId, itemId, outfitId: outfit.id, wornAt, note: outfit.name });
+    newLogs.push({ id: logId, itemId, outfitId: outfit.id, wornAt, wornOn, note: outfit.name });
+  }
+
+  if (entries.length === 0) {
+    return {
+      nextState: state,
+      undo: {
+        outfitId,
+        previousOutfitWearCount: outfit.wearCount,
+        previousOutfitLastWorn: outfit.lastWorn,
+        entries: [],
+      },
+      skippedCount,
+    };
   }
 
   const incrementedSet = new Set(entries.map((e) => e.itemId));
   const now = new Date().toISOString();
+  const wearLogs = [...newLogs, ...state.wearLogs];
+  const nextGarments = recomputeGarmentWearStats(state.garments, wearLogs, incrementedSet);
 
   return {
     nextState: {
       ...state,
       outfits: state.outfits.map((o) =>
         o.id === outfitId
-          ? { ...o, wearCount: o.wearCount + 1, lastWorn: wornAt, updatedAt: now }
+          ? {
+              ...o,
+              wearCount: o.wearCount + 1,
+              lastWorn: !o.lastWorn || wornOn > o.lastWorn ? wornOn : o.lastWorn,
+              updatedAt: now,
+            }
           : o,
       ),
-      garments: state.garments.map((g) =>
-        incrementedSet.has(g.id)
-          ? { ...g, wearCount: g.wearCount + 1, lastWorn: wornAt, updatedAt: now }
-          : g,
-      ),
-      wearLogs: [...newLogs, ...state.wearLogs],
+      garments: nextGarments,
+      wearLogs,
       lastSyncedAt: now,
     },
     undo: {
@@ -290,6 +394,7 @@ export function logOutfitWearState(
       previousOutfitLastWorn: outfit.lastWorn,
       entries,
     },
+    skippedCount,
   };
 }
 
@@ -298,31 +403,42 @@ export function undoOutfitWearState(
   undo: OutfitWearUndoPayload,
 ): ClosetState {
   const now = new Date().toISOString();
-  const prevByItem = new Map(undo.entries.map((e) => [e.itemId, e]));
   const logIds = new Set(undo.entries.map((e) => e.logId));
+  const removedLogs = state.wearLogs.filter((l) => logIds.has(l.id));
+  if (removedLogs.length === 0) return state;
+  const removedItems = new Set(removedLogs.map((l) => l.itemId));
+  const prevByItem = new Map(undo.entries.map((e) => [e.itemId, e]));
+  const wearLogs = state.wearLogs.filter((l) => !logIds.has(l.id));
   return {
     ...state,
     outfits: state.outfits.map((o) =>
       o.id === undo.outfitId
         ? {
             ...o,
-            wearCount: undo.previousOutfitWearCount,
-            lastWorn: undo.previousOutfitLastWorn,
+            wearCount: Math.max(0, o.wearCount - 1),
+            lastWorn: latestWearDay(
+              wearLogs.filter((l) => l.outfitId === o.id),
+              undo.previousOutfitLastWorn,
+            ),
             updatedAt: now,
           }
         : o,
     ),
     garments: state.garments.map((g) => {
-      const prev = prevByItem.get(g.id);
-      if (!prev) return g;
+      if (!removedItems.has(g.id)) return g;
+      const itemLogs = wearLogs.filter((l) => l.itemId === g.id);
+      const wearCount =
+        typeof g.initialWears === 'number'
+          ? g.initialWears + itemLogs.length
+          : Math.max(0, g.wearCount - 1);
       return {
         ...g,
-        wearCount: prev.previousWearCount,
-        lastWorn: prev.previousLastWorn,
+        wearCount,
+        lastWorn: latestWearDay(itemLogs, prevByItem.get(g.id)?.previousLastWorn ?? null),
         updatedAt: now,
       };
     }),
-    wearLogs: state.wearLogs.filter((l) => !logIds.has(l.id)),
+    wearLogs,
     lastSyncedAt: now,
   };
 }
@@ -409,4 +525,59 @@ export function restoreDemoState(state: ClosetState): ClosetState {
     demoWiped: false,
     lastSyncedAt: new Date().toISOString(),
   };
+}
+
+/**
+ * Replays writes that have not reached the server yet on top of a fresh server snapshot,
+ * so a sync never makes something you just did disappear. Safe when the server already
+ * has an operation but its reply was lost.
+ */
+export function applyPendingOps(state: ClosetState, ops: PendingOperation[]): ClosetState {
+  return ops.reduce((s, op) => {
+    const hasLog = (id: string) => s.wearLogs.some((l) => l.id === id);
+    switch (op.type) {
+      case 'wear.log': {
+        const { logId, itemId, wornAt, wornOn } = op.payload;
+        return hasLog(logId)
+          ? s
+          : (logWearState(s, itemId, wornAt, logId, wornOn)?.nextState ?? s);
+      }
+      case 'wear.undo':
+        return undoWearState(s, op.payload.itemId, op.payload.logId, {
+          lastWorn: op.payload.previousLastWorn,
+        });
+      case 'item.update':
+        return updateGarmentState(s, op.payload.itemId, op.payload.patch);
+      case 'item.reorder': {
+        const rank = new Map(op.payload.orders.map((o) => [o.id, o.manualOrder]));
+        return {
+          ...s,
+          garments: s.garments.map((g) =>
+            rank.has(g.id) ? { ...g, manualOrder: rank.get(g.id) ?? undefined } : g,
+          ),
+        };
+      }
+      case 'item.delete':
+        return { ...s, garments: s.garments.filter((g) => g.id !== op.payload.itemId) };
+      case 'outfit.upsert': {
+        const { outfit } = op.payload;
+        const onServer = s.outfits.find((o) => o.id === outfit.id);
+        return upsertOutfitState(
+          s,
+          onServer
+            ? { ...outfit, wearCount: onServer.wearCount, lastWorn: onServer.lastWorn }
+            : outfit,
+        );
+      }
+      case 'outfit.delete':
+        return deleteOutfitState(s, op.payload.outfitId);
+      case 'outfit.wear': {
+        const { outfitId, wornAt, wornOn, entries } = op.payload;
+        if (entries.some((e) => hasLog(e.logId))) return s;
+        return logOutfitWearState(s, outfitId, wornAt, entries, wornOn)?.nextState ?? s;
+      }
+      case 'outfit.wearUndo':
+        return undoOutfitWearState(s, op.payload);
+    }
+  }, state);
 }

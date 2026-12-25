@@ -1,7 +1,19 @@
 import assert from 'node:assert/strict';
 import { buildZipArchive, crc32 } from '../src/lib/backupExport.ts';
-import { enqueuePendingOp } from '../src/lib/cloudSync.ts';
-import { logOutfitWearState, undoOutfitWearState } from '../src/lib/closetStore.ts';
+import {
+  enqueuePendingOp,
+  flushPendingOps,
+  isAppsScriptUrl,
+  loadPendingOps,
+  persistPendingOp,
+} from '../src/lib/cloudSync.ts';
+import {
+  applyPendingOps,
+  logOutfitWearState,
+  logWearState,
+  undoOutfitWearState,
+  undoWearState,
+} from '../src/lib/closetStore.ts';
 import { findLikelyDuplicates } from '../src/lib/duplicates.ts';
 import {
   filterGarments,
@@ -39,6 +51,9 @@ const mk = (overrides: Partial<Garment>): Garment => ({
   dominantHex: '#DDD',
   dominantLuminance: overrides.dominantLuminance ?? 0.5,
   manualOrder: overrides.manualOrder,
+  pinned: overrides.pinned,
+  acquiredOn: overrides.acquiredOn,
+  initialWears: overrides.initialWears,
   wearCount: overrides.wearCount ?? 1,
   lastWorn: overrides.lastWorn === undefined ? '2026-12-20' : overrides.lastWorn,
   archived: overrides.archived ?? false,
@@ -220,4 +235,99 @@ const dv = new DataView(zip.buffer);
 assert.equal(dv.getUint32(0, true), 0x04034b50, 'ZIP must start with local file header PK\\x03\\x04');
 assert.equal(dv.getUint32(zip.length - 22, true), 0x06054b50, 'ZIP must end with EOCD PK\\x05\\x06');
 
-console.log('ALL CHECKS PASSED (9 assertion groups)');
+// 10. Undo takes back one wear, even when another device logged more in between
+const LS = new Map<string, string>();
+Object.assign(globalThis, {
+  localStorage: {
+    getItem: (k: string) => LS.get(k) ?? null,
+    setItem: (k: string, v: string) => void LS.set(k, v),
+    removeItem: (k: string) => void LS.delete(k),
+  },
+});
+const oneShirt: ClosetState = {
+  garments: [mk({ id: 's', wearCount: 0, lastWorn: null })],
+  outfits: [],
+  wearLogs: [],
+  styleRequests: [],
+  outfitTrayIds: [],
+  lastSyncedAt: '',
+  demoWiped: false,
+};
+const wearA = logWearState(oneShirt, 's', '2026-12-01T00:00:00.000Z', 'A', '2026-12-01')!;
+const wearB = logWearState(wearA.nextState, 's', '2026-12-02T00:00:00.000Z', 'B', '2026-12-02')!;
+const afterUndo = undoWearState(wearB.nextState, 's', 'A', wearA.previous);
+assert.equal(afterUndo.garments[0].wearCount, 1);
+assert.equal(afterUndo.garments[0].lastWorn, '2026-12-02');
+
+// 11. Unsent writes survive a fresh server snapshot, and replaying a delivered one is a no-op
+const wearOp = (id: string, wornOn = '2026-12-03'): PendingOperation => ({
+  id: `op-${id}`,
+  type: 'wear.log',
+  payload: { logId: id, itemId: 's', wornAt: `${wornOn}T00:00:00.000Z`, wornOn },
+  createdAt: '',
+});
+assert.equal(applyPendingOps(oneShirt, [wearOp('C')]).garments[0].wearCount, 1);
+assert.equal(applyPendingOps(wearA.nextState, [wearOp('A', '2026-12-01')]).garments[0].wearCount, 1);
+
+// 12. The queue keeps order, stops at the first failure and keeps writes queued mid-flush
+const cfg = { apiUrl: 'x', authMode: 'passphrase', connectedAt: '' } as const;
+persistPendingOp(wearOp('1', '2026-12-04'));
+persistPendingOp(wearOp('2', '2026-12-05'));
+const sent: string[] = [];
+const flaky = await flushPendingOps(cfg, async (_url, body) => {
+  sent.push(String(body.logId));
+  if (body.logId === '1') persistPendingOp(wearOp('3', '2026-12-06'));
+  if (body.logId === '2') throw new Error('network');
+  return { ok: true };
+});
+assert.deepEqual(sent, ['1', '2']);
+assert.deepEqual(flaky.remaining.map((o) => o.id), ['op-2', 'op-3']);
+const drained = await flushPendingOps(cfg, async () => ({ ok: true }));
+assert.equal(drained.remaining.length, 0);
+assert.equal(loadPendingOps().length, 0);
+
+// 13. Only a deployed Apps Script URL is accepted as a backend
+assert.ok(isAppsScriptUrl('https://script.google.com/macros/s/AKfycb_x-1/exec'));
+assert.ok(isAppsScriptUrl('https://script.google.com/a/macros/example.com/s/AKfycbx/exec'));
+assert.ok(!isAppsScriptUrl('https://evil.example/exec'));
+assert.ok(!isAppsScriptUrl('https://script.google.com.evil.example/macros/s/x/exec'));
+
+// 14. Dark pieces in one section are not all "duplicates" of each other
+const black = mk({ id: 'black', name: 'Pleated wool', color: 'Black', dominantLuminance: 0.004 });
+assert.equal(
+  findLikelyDuplicates(
+    { category: 'Tops', subcategory: 'Knitwear', color: 'Navy', dominantLuminance: 0.03 },
+    [black],
+  ).length,
+  0,
+);
+
+// 15. Season is a hard rule for the local stylist
+const winterCloset = [
+  mk({ id: 'knit', category: 'Tops', seasons: ['Winter'] }),
+  mk({ id: 'tee', category: 'Tops', seasons: ['Summer', 'All-Season'] }),
+  mk({ id: 'flannel', category: 'Bottoms', seasons: ['Winter'] }),
+  mk({ id: 'linen', category: 'Bottoms', seasons: ['Summer'] }),
+  mk({ id: 'shoe', category: 'Shoes', seasons: ['Summer'] }),
+];
+for (const look of generateLocalStyleOutfits('walk, -20°C', null, winterCloset)) {
+  assert.deepEqual([...look.itemIds].sort(), ['flannel', 'knit', 'shoe']);
+}
+
+// 16. Newly acquired unworn item does not show under "Unworn 6+ months"
+assert.equal(isUnwornSixMonths(mk({ lastWorn: null, acquiredOn: '2026-12-20' }), NOW), false);
+assert.equal(isUnwornSixMonths(mk({ lastWorn: null, acquiredOn: '2026-01-10' }), NOW), true);
+
+// 17. One wear per piece per local day
+const sameDay = logWearState(wearA.nextState, 's', '2026-12-01T18:00:00.000Z', 'DUP', '2026-12-01')!;
+assert.equal(sameDay.deduplicated, true);
+assert.equal(sameDay.nextState.wearLogs.length, 1);
+
+// 18. Pin to front sorts ahead of luminance order
+const pinnedSort = sortGarments([
+  mk({ id: 'bright', dominantLuminance: 0.9 }),
+  mk({ id: 'dark-pinned', dominantLuminance: 0.05, pinned: true }),
+]);
+assert.deepEqual(pinnedSort.map((g) => g.id), ['dark-pinned', 'bright']);
+
+console.log('ALL CHECKS PASSED (18 assertion groups)');

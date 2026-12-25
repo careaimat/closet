@@ -14,6 +14,13 @@ const PENDING_OPS_KEY = 'pjs-closet-pending-ops-v1';
 const API_URL_HINT_KEY = 'pjs-closet-api-url-hint-v1';
 
 const BATCH_SIZE = 8;
+const PARALLEL_BATCHES = 3;
+const REQUEST_TIMEOUT_MS = 60_000;
+
+/** Only a deployed Apps Script web app can be a closet backend. */
+export function isAppsScriptUrl(value: string): boolean {
+  return /^https:\/\/script\.google\.com\/(a\/)?macros\/[\w./-]+\/exec$/.test(value.trim());
+}
 
 interface ApiResponse<T = Record<string, unknown>> {
   ok: boolean;
@@ -62,10 +69,14 @@ export function consumeApiUrlFromQuery(): { hint: string | null; fromQuery: bool
   try {
     const url = new URL(window.location.href);
     const param = url.searchParams.get('api');
-    if (param && param.startsWith('https://')) {
-      localStorage.setItem(API_URL_HINT_KEY, param.trim());
+    if (param) {
       url.searchParams.delete('api');
       window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+    }
+    // A link may introduce an endpoint, never swap the one this device already uses:
+    // otherwise any stranger's link could collect your passphrase.
+    if (param && isAppsScriptUrl(param) && !loadCloudConfig()) {
+      localStorage.setItem(API_URL_HINT_KEY, param.trim());
       return { hint: param.trim(), fromQuery: true };
     }
     return { hint: localStorage.getItem(API_URL_HINT_KEY), fromQuery: false };
@@ -104,6 +115,8 @@ async function postAppsScript(
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
     redirect: 'follow',
     body: JSON.stringify(payload),
+    // A stalled mobile connection must not block the sync queue forever
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (!res.ok) {
     throw new Error(`Cloud request failed (${res.status})`);
@@ -216,6 +229,7 @@ export async function fetchRawDriveBytes(
 
 export async function createStyleRequestCloud(
   config: CloudConfig,
+  id: string,
   prompt: string,
   weather: WeatherSnapshot | null,
   skipAi = false,
@@ -223,6 +237,7 @@ export async function createStyleRequestCloud(
   const data = await postAppsScript(config.apiUrl, {
     action: 'style.create',
     sessionToken: config.sessionToken,
+    id,
     prompt,
     weather,
     skipAi,
@@ -246,6 +261,14 @@ export async function fetchStyleRequestsCloud(
   return Array.isArray(data.requests) ? (data.requests as StyleRequest[]) : [];
 }
 
+/** Rebuilds image URLs from IndexedDB only. Works with no connection at all. */
+export async function hydrateCachedThumbnails(items: Garment[]): Promise<Record<string, string>> {
+  const found = await Promise.all(
+    items.map(async (g) => [g.id, await getCachedImageUrl(g.thumbFileId ?? '')] as const),
+  );
+  return Object.fromEntries(found.filter((e): e is [string, string] => Boolean(e[1])));
+}
+
 /**
  * Hydrates cached IndexedDB URLs immediately, then batch-fetches any missing
  * private Drive thumbnails in small chunks so 200+ items load smoothly on phone.
@@ -255,35 +278,25 @@ export async function hydrateThumbnails(
   items: Garment[],
   onBatch: (updates: Record<string, string>) => void,
 ): Promise<void> {
-  const cachedUpdates: Record<string, string> = {};
-  const missing: { itemId: string; fileId: string }[] = [];
+  const cached = await hydrateCachedThumbnails(items);
+  if (Object.keys(cached).length > 0) onBatch(cached);
 
-  for (const item of items) {
-    if (!item.thumbFileId) continue;
-    const hit = await getCachedImageUrl(item.thumbFileId);
-    if (hit) {
-      cachedUpdates[item.id] = hit;
-    } else {
-      missing.push({ itemId: item.id, fileId: item.thumbFileId });
-    }
-  }
-
-  if (Object.keys(cachedUpdates).length > 0) {
-    onBatch(cachedUpdates);
-  }
-
+  const missing = items.flatMap((g) =>
+    g.thumbFileId && !cached[g.id] ? [{ itemId: g.id, fileId: g.thumbFileId }] : [],
+  );
+  const chunks: (typeof missing)[] = [];
   for (let i = 0; i < missing.length; i += BATCH_SIZE) {
-    const chunk = missing.slice(i, i + BATCH_SIZE);
+    chunks.push(missing.slice(i, i + BATCH_SIZE));
+  }
+
+  const loadChunk = async (chunk: typeof missing) => {
     const data = await postAppsScript(config.apiUrl, {
       action: 'image.batch',
       sessionToken: config.sessionToken,
       fileIds: chunk.map((c) => c.fileId),
     });
-    if (!data.ok || !data.images || typeof data.images !== 'object') continue;
-    const images = data.images as Record<
-      string,
-      { mimeType?: string; base64?: string }
-    >;
+    if (!data.ok || !data.images || typeof data.images !== 'object') return;
+    const images = data.images as Record<string, { mimeType?: string; base64?: string }>;
     const updates: Record<string, string> = {};
     for (const entry of chunk) {
       const img = images[entry.fileId];
@@ -294,10 +307,16 @@ export async function hydrateThumbnails(
         img.mimeType || 'image/webp',
       );
     }
-    if (Object.keys(updates).length > 0) {
-      onBatch(updates);
+    if (Object.keys(updates).length > 0) onBatch(updates);
+  };
+
+  const worker = async () => {
+    for (let chunk = chunks.shift(); chunk; chunk = chunks.shift()) {
+      // One bad batch leaves a few placeholders; it must not stop the rest
+      await loadChunk(chunk).catch(() => undefined);
     }
-  }
+  };
+  await Promise.all(Array.from({ length: PARALLEL_BATCHES }, worker));
 }
 
 export async function fetchHighResImage(
@@ -340,10 +359,7 @@ export function savePendingOps(ops: PendingOperation[]): void {
   }
 }
 
-/**
- * Adds an idempotent operation to the offline queue.
- * Coalesces duplicate ops with the same `id` or matching `item.update` target.
- */
+/** Adds an operation to the offline queue. Only the latest full reorder is worth sending. */
 export function enqueuePendingOp(
   ops: PendingOperation[],
   next: PendingOperation,
@@ -355,52 +371,71 @@ export function enqueuePendingOp(
   return [...ops, next];
 }
 
+/** Saves the operation to disk before anything else can run, then returns the queue. */
+export function persistPendingOp(op: PendingOperation): PendingOperation[] {
+  const next = enqueuePendingOp(loadPendingOps(), op);
+  savePendingOps(next);
+  return next;
+}
+
 export function clearPendingOps(): void {
   savePendingOps([]);
 }
 
+let syncChain: Promise<unknown> = Promise.resolve();
+
+/**
+ * Runs one sync job at a time, across tabs where the browser supports Web Locks.
+ * Two overlapping flushes would send writes twice, out of order, and overwrite each
+ * other's view of what is left in the queue.
+ */
+export function withSyncLock<T>(job: () => Promise<T>): Promise<T> {
+  const run = () =>
+    typeof navigator !== 'undefined' && navigator.locks
+      ? (navigator.locks.request('pjs-closet-sync', job) as Promise<T>)
+      : job();
+  const result = syncChain.then(run, run);
+  syncChain = result.catch(() => undefined);
+  return result;
+}
+
+export interface FlushResult {
+  remaining: PendingOperation[];
+  unauthorized: boolean;
+  /** Set when the server answered but refused the write (as opposed to being unreachable). */
+  rejected: string | null;
+}
+
+/**
+ * Sends queued writes oldest first and removes each one only after the server confirms it.
+ * Stops at the first failure so an Undo can never overtake the wear it undoes.
+ * Call inside withSyncLock.
+ */
 export async function flushPendingOps(
   config: CloudConfig,
-): Promise<{ remaining: PendingOperation[]; flushedCount: number; unauthorized: boolean }> {
-  const queue = loadPendingOps();
-  if (queue.length === 0) {
-    return { remaining: [], flushedCount: 0, unauthorized: false };
-  }
-
-  let flushedCount = 0;
-  const remaining: PendingOperation[] = [];
-  let unauthorized = false;
-
-  for (let i = 0; i < queue.length; i++) {
-    const op = queue[i];
-    if (unauthorized) {
-      remaining.push(op);
-      continue;
-    }
+  send: typeof postAppsScript = postAppsScript,
+): Promise<FlushResult> {
+  for (;;) {
+    // Re-read each time: more writes may have been queued while the last one was in flight
+    const op = loadPendingOps()[0];
+    if (!op) return { remaining: [], unauthorized: false, rejected: null };
+    let rejected: string | null = null;
+    let unauthorized = false;
     try {
-      const res = await postAppsScript(config.apiUrl, {
+      const res = await send(config.apiUrl, {
         action: op.type,
         sessionToken: config.sessionToken,
         ...op.payload,
       });
       if (res.ok) {
-        flushedCount++;
-      } else if (res.code === 'UNAUTHORIZED') {
-        unauthorized = true;
-        remaining.push(op);
-      } else {
-        remaining.push(op);
+        savePendingOps(loadPendingOps().filter((o) => o.id !== op.id));
+        continue;
       }
+      unauthorized = res.code === 'UNAUTHORIZED';
+      rejected = unauthorized ? null : res.error || 'The server refused a change';
     } catch {
-      // Keep this and subsequent ops queued for next reconnect
-      remaining.push(op);
-      for (let j = i + 1; j < queue.length; j++) {
-        remaining.push(queue[j]);
-      }
-      break;
+      // Unreachable: keep everything queued for the next attempt
     }
+    return { remaining: loadPendingOps(), unauthorized, rejected };
   }
-
-  savePendingOps(remaining);
-  return { remaining, flushedCount, unauthorized };
 }

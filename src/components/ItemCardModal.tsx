@@ -41,9 +41,26 @@ interface ItemCardModalProps {
     itemId: string,
     patch: Partial<Omit<Garment, 'id' | 'slug' | 'createdAt'>>,
   ) => void;
-  onReorder: (itemId: string, direction: -1 | 1) => void;
-  onResetOrder: () => void;
-  hasManualOrder: boolean;
+  onTogglePin: (item: Garment) => void;
+  wornToday: boolean;
+}
+
+function draftFrom(g: Garment) {
+  return {
+    name: g.name,
+    description: g.description,
+    brand: g.brand,
+    size: g.size,
+    color: g.color,
+    material: g.material,
+    category: g.category,
+    subcategory: g.subcategory,
+    condition: g.condition,
+    seasons: g.seasons,
+    occasions: g.occasions,
+    acquiredOn: g.acquiredOn ?? '',
+    notes: g.notes,
+  };
 }
 
 export function ItemCardModal({
@@ -52,8 +69,6 @@ export function ItemCardModal({
   inOutfitTray,
   canPrev,
   canNext,
-  positionInOrder,
-  totalInOrder,
   onPrev,
   onNext,
   onClose,
@@ -61,48 +76,26 @@ export function ItemCardModal({
   onToggleOutfitTray,
   onToggleArchive,
   onSaveEdit,
-  onReorder,
-  onResetOrder,
-  hasManualOrder,
+  onTogglePin,
+  wornToday,
 }: ItemCardModalProps) {
   const [editing, setEditing] = useState(false);
   const [justLogged, setJustLogged] = useState(false);
+  const [draft, setDraft] = useState(() => draftFrom(garment));
   const closeBtnRef = useRef<HTMLButtonElement>(null);
+  // Kept in a ref so the focus/scroll-lock effect runs once per open, not on every App render
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const originalRef = useRef(draft);
 
-  const [draft, setDraft] = useState({
-    name: garment.name,
-    description: garment.description,
-    brand: garment.brand,
-    size: garment.size,
-    color: garment.color,
-    material: garment.material,
-    category: garment.category,
-    subcategory: garment.subcategory,
-    condition: garment.condition,
-    seasons: garment.seasons,
-    occasions: garment.occasions,
-    notes: garment.notes,
-  });
 
-  // Sync draft when switching garments via arrow keys
+  // Reset only when a different garment is shown. A background sync hands us new objects for
+  // the same garment, and must not close the form or discard what is being typed.
   useEffect(() => {
     setEditing(false);
     setJustLogged(false);
-    setDraft({
-      name: garment.name,
-      description: garment.description,
-      brand: garment.brand,
-      size: garment.size,
-      color: garment.color,
-      material: garment.material,
-      category: garment.category,
-      subcategory: garment.subcategory,
-      condition: garment.condition,
-      seasons: garment.seasons,
-      occasions: garment.occasions,
-      notes: garment.notes,
-    });
-  }, [garment.id, garment.name, garment.description, garment.brand, garment.size, garment.color, garment.material, garment.category, garment.subcategory, garment.condition, garment.seasons, garment.occasions, garment.notes]);
+    setDraft(draftFrom(garment));
+  }, [garment.id]);
 
   useEffect(() => {
     const previouslyFocused = document.activeElement as HTMLElement | null;
@@ -112,7 +105,7 @@ export function ItemCardModal({
     document.body.classList.add('modal-open');
     document.body.style.overflow = 'hidden';
 
-    const unbindBack = bindTelegramBackButton(onClose);
+    const unbindBack = bindTelegramBackButton(() => onCloseRef.current());
 
     return () => {
       document.documentElement.classList.remove('modal-open');
@@ -121,7 +114,7 @@ export function ItemCardModal({
       unbindBack();
       previouslyFocused?.focus?.();
     };
-  }, [onClose]);
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -167,11 +160,19 @@ export function ItemCardModal({
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
-    onSaveEdit(garment.id, {
+    const next = {
       ...draft,
       name: draft.name.trim() || garment.name,
       subcategory: draft.subcategory.trim() || garment.subcategory,
-    });
+    };
+    // Send only what changed here, so an edit made on another device is not overwritten
+    const patch = Object.fromEntries(
+      Object.entries(next).filter(
+        ([k, v]) =>
+          JSON.stringify(v) !== JSON.stringify(originalRef.current[k as keyof typeof next]),
+      ),
+    ) as Partial<typeof next>;
+    if (Object.keys(patch).length > 0) onSaveEdit(garment.id, patch);
     setEditing(false);
   };
 
@@ -204,17 +205,6 @@ export function ItemCardModal({
             data-high-lum={garment.dominantLuminance >= 0.72 ? 'true' : undefined}
             decoding="async"
           />
-
-          <div className="visual-readout">
-            <span
-              className="swatch-chip"
-              style={{ backgroundColor: garment.dominantHex }}
-              aria-hidden="true"
-            />
-            <span className="tabular">
-              L {garment.dominantLuminance.toFixed(2)}
-            </span>
-          </div>
 
           <div className="visual-nav-controls" aria-label="Browse items">
             <button
@@ -318,56 +308,39 @@ export function ItemCardModal({
                   </dd>
                 </div>
                 <div className="ledger-row">
+                  <dt>Acquired</dt>
+                  <dd className="tabular">
+                    {garment.acquiredOn ? formatShortDate(garment.acquiredOn) : '—'}
+                  </dd>
+                </div>
+                <div className="ledger-row">
                   <dt>Notes</dt>
                   <dd>{garment.notes || '—'}</dd>
                 </div>
               </dl>
 
-              {totalInOrder > 1 && (
-                <div className="sort-override-row">
-                  <span className="tabular">
-                    Position {positionInOrder + 1} of {totalInOrder}
-                  </span>
-                  <div className="order-actions">
-                    <button
-                      type="button"
-                      className="order-link"
-                      disabled={positionInOrder <= 0}
-                      onClick={() => onReorder(garment.id, -1)}
-                    >
-                      Earlier
-                    </button>
-                    <button
-                      type="button"
-                      className="order-link"
-                      disabled={positionInOrder >= totalInOrder - 1}
-                      onClick={() => onReorder(garment.id, 1)}
-                    >
-                      Later
-                    </button>
-                    {hasManualOrder && (
-                      <button
-                        type="button"
-                        className="order-link"
-                        onClick={onResetOrder}
-                      >
-                        Auto
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
+              <div className="sort-override-row">
+                <span>{garment.pinned ? 'Pinned to front' : 'Sorted light to dark'}</span>
+                <button
+                  type="button"
+                  className="order-link"
+                  onClick={() => onTogglePin(garment)}
+                >
+                  {garment.pinned ? 'Unpin' : 'Pin to front'}
+                </button>
+              </div>
 
-              <div className="detail-actions">
+              <div className="detail-actions detail-actions-sticky">
                 <button
                   type="button"
                   className="primary-action-btn"
+                  disabled={wornToday}
                   onClick={handleWearClick}
                 >
-                  {justLogged ? (
+                  {justLogged || wornToday ? (
                     <>
                       <Check size={15} strokeWidth={1.6} />
-                      <span>Logged for today</span>
+                      <span>Worn today</span>
                     </>
                   ) : (
                     <span>Wore it today</span>
@@ -397,7 +370,11 @@ export function ItemCardModal({
                   <button
                     type="button"
                     className="secondary-action-btn"
-                    onClick={() => setEditing(true)}
+                    onClick={() => {
+                      originalRef.current = draftFrom(garment);
+                      setDraft(originalRef.current);
+                      setEditing(true);
+                    }}
                   >
                     <Pencil size={12.5} strokeWidth={1.4} />
                     <span>Edit</span>
@@ -563,6 +540,16 @@ export function ItemCardModal({
                     </button>
                   ))}
                 </div>
+              </div>
+
+              <div className="edit-field">
+                <label htmlFor="edit-acquired">Acquired date</label>
+                <input
+                  id="edit-acquired"
+                  type="date"
+                  value={draft.acquiredOn}
+                  onChange={(e) => setDraft((d) => ({ ...d, acquiredOn: e.target.value }))}
+                />
               </div>
 
               <div className="edit-field">

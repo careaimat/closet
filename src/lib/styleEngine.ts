@@ -2,6 +2,7 @@ import type {
   CanvasItemPlacement,
   Garment,
   Occasion,
+  Season,
   StyleOutfitSuggestion,
   WeatherSnapshot,
 } from '../types/closet.ts';
@@ -14,6 +15,7 @@ function wmoCondition(code: number): string {
   if (code <= 67) return 'Rain';
   if (code <= 77) return 'Snow';
   if (code <= 82) return 'Showers';
+  if (code <= 86) return 'Snow showers';
   return 'Storm';
 }
 
@@ -38,7 +40,10 @@ export async function fetchCurrentWeather(): Promise<WeatherSnapshot> {
   const data = (await res.json()) as {
     current?: { temperature_2m?: number; weather_code?: number };
   };
-  const temp = Math.round(data.current?.temperature_2m ?? 0);
+  if (typeof data.current?.temperature_2m !== 'number') {
+    throw new Error('Weather data is unavailable right now'); // not "0°C"
+  }
+  const temp = Math.round(data.current.temperature_2m);
   const condition = wmoCondition(Number(data.current?.weather_code ?? 0));
   return {
     summary: `${temp}°C · ${condition}`,
@@ -46,6 +51,88 @@ export async function fetchCurrentWeather(): Promise<WeatherSnapshot> {
     condition,
     source: 'open-meteo',
   };
+}
+
+/**
+ * Fetches today's daytime (08:00–22:00) feels-like low/high and precipitation chance
+ * for a saved city via free Open-Meteo geocoding + forecast (no API key).
+ */
+export async function fetchCityDailyWeather(city: string): Promise<WeatherSnapshot> {
+  const query = city.trim();
+  if (!query) throw new Error('Enter a city name');
+  const geoUrl =
+    `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(query)}` +
+    '&count=1&language=en&format=json';
+  const geoRes = await fetch(geoUrl);
+  if (!geoRes.ok) throw new Error(`City lookup failed (${geoRes.status})`);
+  const geo = (await geoRes.json()) as {
+    results?: { latitude: number; longitude: number; name: string }[];
+  };
+  const place = geo.results?.[0];
+  if (!place) throw new Error(`Could not find “${query}”`);
+
+  const fcUrl =
+    `https://api.open-meteo.com/v1/forecast?latitude=${place.latitude.toFixed(3)}` +
+    `&longitude=${place.longitude.toFixed(3)}` +
+    '&hourly=apparent_temperature,precipitation_probability,weather_code&timezone=auto&forecast_days=1';
+  const fcRes = await fetch(fcUrl);
+  if (!fcRes.ok) throw new Error(`Forecast unavailable (${fcRes.status})`);
+  const data = (await fcRes.json()) as {
+    hourly?: {
+      apparent_temperature?: number[];
+      precipitation_probability?: number[];
+      weather_code?: number[];
+    };
+  };
+  const temps = (data.hourly?.apparent_temperature ?? []).slice(8, 23).filter((n) => Number.isFinite(n));
+  const precips = (data.hourly?.precipitation_probability ?? []).slice(8, 23).filter((n) => Number.isFinite(n));
+  const codes = (data.hourly?.weather_code ?? []).slice(8, 23).filter((n) => Number.isFinite(n));
+  if (temps.length === 0) throw new Error('Forecast data unavailable right now');
+
+  const low = Math.round(Math.min(...temps));
+  const high = Math.round(Math.max(...temps));
+  const maxPrecip = precips.length ? Math.round(Math.max(...precips)) : 0;
+  const worstCode = codes.length ? Math.max(...codes) : 0;
+  const condition = wmoCondition(worstCode);
+  const midTemp = Math.round((low + high) / 2);
+
+  return {
+    summary: `Feels ${low}° to ${high}°C · ${condition}${maxPrecip >= 30 ? ` (${maxPrecip}%)` : ''}`,
+    tempC: midTemp,
+    feelsLikeLowC: low,
+    feelsLikeHighC: high,
+    precipChance: maxPrecip,
+    city: place.name,
+    condition,
+    source: 'open-meteo',
+  };
+}
+
+export function pickTodayQuietNudge(
+  garments: Garment[],
+  lookItemIds: string[],
+  now: Date = new Date(),
+): string | null {
+  const members = lookItemIds
+    .map((id) => garments.find((g) => g.id === id))
+    .filter((g): g is Garment => Boolean(g));
+  if (members.length === 0) return null;
+
+  const oldest = [...members].sort((a, b) =>
+    (a.lastWorn ?? '0000').localeCompare(b.lastWorn ?? '0000'),
+  )[0];
+  if (!oldest) return null;
+  if (!oldest.lastWorn) return `Unworn piece: ${oldest.name}`;
+
+  const m = oldest.lastWorn.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  const d = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(oldest.lastWorn);
+  if (Number.isNaN(d.getTime())) return null;
+  const days = Math.round((now.getTime() - d.getTime()) / (24 * 60 * 60 * 1000));
+  if (days >= 45) {
+    const label = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+    return `Not worn since ${label} — ${oldest.name}`;
+  }
+  return null;
 }
 
 /**
@@ -223,13 +310,28 @@ export function generateLocalStyleOutfits(
   garments: Garment[],
 ): StyleOutfitSuggestion[] {
   const active = garments.filter((g) => !g.archived);
-  const tops = active.filter((g) => g.category === 'Tops');
-  const bottoms = active.filter((g) => g.category === 'Bottoms');
-  const shoes = active.filter((g) => g.category === 'Shoes');
-  const outerwear = active.filter((g) => g.category === 'Outerwear');
-  const accessories = active.filter((g) => g.category === 'Accessories');
-
   const { tempC, isCold, isWarm, isRain, occasion } = parsePromptSignals(prompt, weather);
+  const inCategory = (category: Garment['category']) => {
+    const all = active.filter((g) => g.category === category);
+    // Season is a rule, not a score: no linen in the snow, unless that is all there is.
+    // A piece tagged for the opposite season only counts as All-Season when nothing better fits.
+    const wanted: Season[] = isCold ? ['Winter', 'Autumn'] : isWarm ? ['Summer', 'Spring'] : [];
+    if (wanted.length === 0) return all;
+    const avoid: Season = isCold ? 'Summer' : 'Winter';
+    const fits = all.filter(
+      (g) =>
+        g.seasons.length === 0 ||
+        ((g.seasons.includes('All-Season') || g.seasons.some((s) => wanted.includes(s))) &&
+          !g.seasons.includes(avoid)),
+    );
+    return fits.length > 0 ? fits : all;
+  };
+  const tops = inCategory('Tops');
+  const bottoms = inCategory('Bottoms');
+  const shoes = inCategory('Shoes');
+  const outerwear = inCategory('Outerwear');
+  const accessories = inCategory('Accessories');
+
   const wantsOuterwear = isCold || isRain || (!isWarm && outerwear.length > 0);
   const wantsAccessory = isCold && accessories.length > 0;
 

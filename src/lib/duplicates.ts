@@ -15,8 +15,18 @@ export interface DuplicateMatch {
   reasons: string[];
 }
 
+const MAX_LIGHTNESS_DIFF = 4;
+
 function norm(v?: string): string {
   return (v ?? '').trim().toLowerCase();
+}
+
+/**
+ * CIE lightness (0..100) from linear luminance. Black, charcoal and navy all sit between
+ * 0 and 0.08 in luminance but look clearly different, which L* reflects.
+ */
+function lightness(luminance: number): number {
+  return luminance <= 0.008856 ? luminance * 903.3 : 116 * Math.cbrt(luminance) - 16;
 }
 
 function tokenOverlap(a: string, b: string): number {
@@ -62,13 +72,13 @@ export function findLikelyDuplicates(
       typeof candidate.dominantLuminance === 'number' &&
       Number.isFinite(candidate.dominantLuminance);
     const lumDiff = hasLum
-      ? Math.abs(item.dominantLuminance - candidate.dominantLuminance!)
-      : 1;
+      ? Math.abs(lightness(item.dominantLuminance) - lightness(candidate.dominantLuminance!))
+      : Infinity;
 
     if (sameColor) {
       score += 30;
       reasons.push(`Matching color (${item.color})`);
-    } else if (hasLum && lumDiff <= 0.08) {
+    } else if (hasLum && lumDiff <= MAX_LIGHTNESS_DIFF) {
       score += 22;
       reasons.push(
         `Very close tone (L ${candidate.dominantLuminance!.toFixed(2)} vs ${item.dominantLuminance.toFixed(2)})`,

@@ -7,7 +7,7 @@ export type Category =
 
 export type TabId = 'Everything' | Category;
 
-export type WorkspaceView = 'archive' | 'outfits' | 'style' | 'history' | 'acquisitions';
+export type WorkspaceView = 'archive' | 'today' | 'outfits' | 'style' | 'history' | 'acquisitions';
 
 export type Season = 'Spring' | 'Summer' | 'Autumn' | 'Winter' | 'All-Season';
 
@@ -28,6 +28,7 @@ export interface WearLogEntry {
   itemId: string;
   outfitId?: string;
   wornAt: string;
+  wornOn?: string; // local calendar date YYYY-MM-DD
   note?: string;
 }
 
@@ -55,6 +56,10 @@ export interface Outfit {
 export interface WeatherSnapshot {
   summary: string;
   tempC?: number | null;
+  feelsLikeLowC?: number | null;
+  feelsLikeHighC?: number | null;
+  precipChance?: number | null;
+  city?: string;
   condition?: string;
   source: 'manual' | 'open-meteo';
 }
@@ -95,9 +100,14 @@ export interface Garment {
   fullUrl: string;
   thumbFileId?: string;
   fullFileId?: string;
+  originalFileId?: string;
   dominantHex: string;
   dominantLuminance: number;
   manualOrder?: number;
+  pinned?: boolean;
+  initialWears?: number;
+  acquiredOn?: string | null;
+  deletedAt?: string | null;
   wearCount: number;
   lastWorn: string | null;
   archived: boolean;
@@ -139,6 +149,7 @@ export interface CloudConfig {
   sessionToken?: string;
   expiresAt?: string;
   authMode: 'telegram' | 'passphrase';
+  styleMode?: 'auto' | 'queue';
   connectedAt: string;
 }
 
@@ -150,6 +161,7 @@ export type PendingOperation =
         logId: string;
         itemId: string;
         wornAt: string;
+        wornOn?: string;
         note?: string;
       };
       createdAt: string;
@@ -212,6 +224,7 @@ export type PendingOperation =
       payload: {
         outfitId: string;
         wornAt: string;
+        wornOn?: string;
         entries: { logId: string; itemId: string }[];
       };
       createdAt: string;

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { RefreshCw, Unlink, X } from 'lucide-react';
-import { maskApiUrl } from '../lib/cloudSync.ts';
+import { isAppsScriptUrl, maskApiUrl } from '../lib/cloudSync.ts';
 import type { CloudConfig, SyncStatus } from '../types/closet.ts';
 
 interface ConnectCloudModalProps {
@@ -13,6 +13,7 @@ interface ConnectCloudModalProps {
   isTelegram: boolean;
   onConnect: (apiUrl: string, passphrase: string) => Promise<void>;
   onSyncNow: () => Promise<void>;
+  onToggleStyleMode?: () => void;
   onDisconnect: () => void;
   onClose: () => void;
 }
@@ -34,6 +35,7 @@ export function ConnectCloudModal({
   isTelegram,
   onConnect,
   onSyncNow,
+  onToggleStyleMode,
   onDisconnect,
   onClose,
 }: ConnectCloudModalProps) {
@@ -42,6 +44,8 @@ export function ConnectCloudModal({
   const [submitting, setSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     const prevFocused = document.activeElement as HTMLElement | null;
@@ -54,7 +58,7 @@ export function ConnectCloudModal({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -65,13 +69,13 @@ export function ConnectCloudModal({
       window.removeEventListener('keydown', onKeyDown);
       prevFocused?.focus?.();
     };
-  }, [onClose]);
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLocalError(null);
     const trimmed = apiUrl.trim();
-    if (!trimmed.startsWith('https://script.google.com/')) {
+    if (!isAppsScriptUrl(trimmed)) {
       setLocalError('Paste your deployed Google Apps Script Web App URL (https://script.google.com/…).');
       return;
     }
@@ -194,7 +198,7 @@ export function ConnectCloudModal({
               Synced via private Google Sheets &amp; Drive with IndexedDB image caching for instant mobile loads.
             </p>
 
-            <dl className="metadata-ledger" style={{ marginBottom: 20 }}>
+            <dl className="metadata-ledger" style={{ marginBottom: 16 }}>
               <div className="ledger-row">
                 <dt>Endpoint</dt>
                 <dd className="tabular">{maskApiUrl(config.apiUrl)}</dd>
@@ -202,6 +206,18 @@ export function ConnectCloudModal({
               <div className="ledger-row">
                 <dt>Auth mode</dt>
                 <dd>{config.authMode === 'telegram' ? 'Telegram Mini App' : 'Passphrase session'}</dd>
+              </div>
+              <div className="ledger-row">
+                <dt>Styling</dt>
+                <dd>
+                  <button
+                    type="button"
+                    className="piece-text-link"
+                    onClick={() => onToggleStyleMode?.()}
+                  >
+                    {config.styleMode === 'queue' ? 'Personal agent queue' : 'Instant AI (default)'}
+                  </button>
+                </dd>
               </div>
               <div className="ledger-row">
                 <dt>Status</dt>

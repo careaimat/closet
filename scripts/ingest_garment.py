@@ -15,6 +15,7 @@ to a chroma-aware border flood-fill + interior hole removal + dust-island purge.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
 import re
@@ -22,7 +23,14 @@ from collections import deque
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+from PIL import Image, ImageCms, ImageDraw, ImageFilter, ImageFont, ImageOps
+
+try:  # iPhone photos are HEIC by default: pip install pillow-heif
+    from pillow_heif import register_heif_opener  # type: ignore
+
+    register_heif_opener()
+except ImportError:
+    pass
 
 PALETTE_HINTS: List[Tuple[str, Tuple[int, int, int]]] = [
     ("Chalk", (238, 238, 235)),
@@ -109,12 +117,33 @@ def estimate_background(img: Image.Image) -> Tuple[Tuple[float, float, float], f
     return bg, spread
 
 
+def load_photo(img_path: Path) -> Image.Image:
+    """Opens upright and in sRGB. Phone photos are often Display P3, which reads as duller colors."""
+    img = Image.open(img_path)
+    icc = img.info.get("icc_profile")
+    img = ImageOps.exif_transpose(img).convert("RGB")
+    if icc:
+        try:
+            src = ImageCms.ImageCmsProfile(io.BytesIO(icc))
+            img = ImageCms.profileToProfile(img, src, ImageCms.createProfile("sRGB"))
+        except ImageCms.PyCMSError:
+            pass
+    img.info.pop("icc_profile", None)
+    return img
+
+
+_rembg_session = None
+
+
 def remove_bg_rembg(img: Image.Image) -> Optional[Image.Image]:
     try:
-        from rembg import remove  # type: ignore
+        from rembg import new_session, remove  # type: ignore
     except ImportError:
         return None
-    out = remove(img.convert("RGBA"))
+    global _rembg_session
+    if _rembg_session is None:  # loading the model is the slow part: do it once per batch
+        _rembg_session = new_session()
+    out = remove(img.convert("RGBA"), session=_rembg_session)
     return out if isinstance(out, Image.Image) else Image.open(out).convert("RGBA")
 
 
@@ -402,7 +431,7 @@ def process_one(
     item_dir = out_root / slug
     item_dir.mkdir(parents=True, exist_ok=True)
 
-    orig = ImageOps.exif_transpose(Image.open(img_path))
+    orig = load_photo(img_path)
     if max(orig.size) > 2400:
         orig.thumbnail((2400, 2400), Image.Resampling.LANCZOS)
 
@@ -466,15 +495,28 @@ def main() -> None:
     out_root = Path(args.out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     results: List[dict] = []
+    failed: List[dict] = []
+    used_slugs: set = set()
 
-    for idx, raw_p in enumerate(args.images):
+    for raw_p in args.images:
         p = Path(raw_p)
-        if not p.exists():
-            raise FileNotFoundError(f"Image not found: {p}")
-        slug_override = args.slug if (args.slug and len(args.images) == 1) else None
-        results.append(process_one(p, out_root, slug_override, args.bg_mode, not args.no_deskew))
+        base = slugify(args.slug if (args.slug and len(args.images) == 1) else p.stem)
+        slug, n = base, 2
+        while slug in used_slugs:  # two photos named alike must not overwrite each other
+            slug, n = f"{base}-{n}", n + 1
+        used_slugs.add(slug)
+        try:
+            results.append(process_one(p, out_root, slug, args.bg_mode, not args.no_deskew))
+        except Exception as err:  # one unreadable photo must not lose the rest of the batch
+            failed.append({"source": str(p), "error": str(err) or type(err).__name__})
 
-    print(json.dumps({"ok": True, "count": len(results), "items": results}, indent=2))
+    print(
+        json.dumps(
+            {"ok": not failed, "count": len(results), "items": results, "failed": failed}, indent=2
+        )
+    )
+    if failed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

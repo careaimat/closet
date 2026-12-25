@@ -8,6 +8,7 @@ import { ItemCardModal } from './components/ItemCardModal.tsx';
 import { OutfitStudioView } from './components/OutfitStudioView.tsx';
 import { StyleMeView } from './components/StyleMeView.tsx';
 import { Toast } from './components/Toast.tsx';
+import { TodayView } from './components/TodayView.tsx';
 import { WearHistoryView } from './components/WearHistoryView.tsx';
 import { exportClosetBackupZip } from './lib/backupExport.ts';
 import {
@@ -16,31 +17,36 @@ import {
   clearPendingOps,
   consumeApiUrlFromQuery,
   createStyleRequestCloud,
-  enqueuePendingOp,
   fetchBootstrap,
   fetchHighResImage,
   fetchStyleRequestsCloud,
   flushPendingOps,
+  hydrateCachedThumbnails,
   hydrateThumbnails,
   loadCloudConfig,
   loadPendingOps,
+  persistPendingOp,
   saveCloudConfig,
-  savePendingOps,
   unlockWithPassphrase,
+  withSyncLock,
+  type FlushResult,
 } from './lib/cloudSync.ts';
 import {
+  applyPendingOps,
   clearOutfitTrayState,
+  defaultState,
   deleteOutfitState,
+  isLoggedOnDay,
   loadClosetState,
   logOutfitWearState,
   logWearState,
   makeId,
-  reorderInSection,
   resetManualOrderState,
   restoreDemoState,
   saveClosetState,
   toggleArchiveState,
   toggleOutfitTrayState,
+  togglePinGarmentState,
   undoOutfitWearState,
   undoWearState,
   updateGarmentState,
@@ -54,6 +60,7 @@ import {
   groupBySubcategory,
   isUnwornSixMonths,
   sortGarments,
+  toLocalDateString,
   type GarmentSection,
 } from './lib/sorting.ts';
 import { autoArrangeCanvas, generateLocalStyleOutfits } from './lib/styleEngine.ts';
@@ -93,8 +100,28 @@ const EMPTY_FILTERS: ClosetFilters = {
 };
 
 export function App() {
-  const [state, setState] = useState<ClosetState>(() => loadClosetState());
-  const [activeView, setActiveView] = useState<WorkspaceView>('archive');
+  const [state, setReactState] = useState<ClosetState>(() => loadClosetState());
+  const stateRef = useRef(state);
+  // Updaters here also queue cloud writes and toasts, so each must run exactly once, right
+  // away. React's own updater form may defer or repeat them, which used to strand writes.
+  const setState = useCallback((update: (prev: ClosetState) => ClosetState) => {
+    stateRef.current = update(stateRef.current);
+    setReactState(stateRef.current);
+  }, []);
+  const [activeView, setActiveView] = useState<WorkspaceView>(() => {
+    try {
+      const url = new URL(window.location.href);
+      const v = url.searchParams.get('view');
+      if (v === 'today' || v === 'outfits' || v === 'style' || v === 'history' || v === 'archive') {
+        url.searchParams.delete('view');
+        window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+        return v;
+      }
+    } catch {
+      // Ignore
+    }
+    return 'archive';
+  });
   const [filters, setFilters] = useState<ClosetFilters>(EMPTY_FILTERS);
   const [layout, setLayout] = useState<ViewLayout>('continuous');
   const [filtersOpen, setFiltersOpen] = useState(false);
@@ -142,44 +169,92 @@ export function App() {
     };
   }, []);
 
-  const syncWithCloud = useCallback(async (cfg: CloudConfig) => {
-    setSyncStatus('syncing');
-    setSyncError(null);
-    try {
-      const flushed = await flushPendingOps(cfg);
-      setPendingOps(flushed.remaining);
-      if (flushed.unauthorized) {
-        setSyncStatus('error');
-        setSyncError('Session expired. Unlock again to resume syncing.');
-        return;
-      }
-
-      const data = await fetchBootstrap(cfg);
+  const applyThumbs = useCallback(
+    (thumbs: Record<string, string>) => {
       setState((prev) => ({
         ...prev,
-        garments: data.items,
-        outfits: data.outfits,
-        wearLogs: data.wearLogs,
-        styleRequests: data.styleRequests,
-        lastSyncedAt: data.serverTime,
+        garments: prev.garments.map((g) =>
+          thumbs[g.id] ? { ...g, thumbUrl: thumbs[g.id] } : g,
+        ),
       }));
-      setSyncStatus(flushed.remaining.length > 0 ? 'offline' : 'synced');
+    },
+    [setState],
+  );
 
-      await hydrateThumbnails(cfg, data.items, (thumbUpdates) => {
-        setState((prev) => ({
-          ...prev,
-          garments: prev.garments.map((g) =>
-            thumbUpdates[g.id] ? { ...g, thumbUrl: thumbUpdates[g.id] } : g,
-          ),
-        }));
-      });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Sync failed';
-      const isAuthErr = (err as Error & { code?: string })?.code === 'UNAUTHORIZED';
-      setSyncError(message);
-      setSyncStatus(isAuthErr || navigator.onLine ? 'error' : 'offline');
+  /** Shows the outcome of a flush. Returns false when there is no point in going on. */
+  const reportFlush = useCallback((res: FlushResult): boolean => {
+    setPendingOps(res.remaining);
+    if (res.unauthorized) {
+      setSyncStatus('error');
+      setSyncError('Session expired. Unlock again to resume syncing.');
+      return false;
     }
+    if (res.remaining.length > 0) {
+      setSyncStatus(res.rejected ? 'error' : 'offline');
+      setSyncError(res.rejected);
+      return !res.rejected;
+    }
+    setSyncStatus('synced');
+    setSyncError(null);
+    return true;
   }, []);
+
+  const syncWithCloud = useCallback(
+    async (cfg: CloudConfig, mayReauth = true): Promise<void> => {
+      setSyncStatus('syncing');
+      setSyncError(null);
+
+      // Inside Telegram an expired session renews itself from initData
+      const reauth = async (): Promise<boolean> => {
+        const initData = getTelegramInitData();
+        if (!mayReauth || !initData) return false;
+        const fresh = await authenticateTelegram(cfg.apiUrl, initData);
+        setCloudConfig(fresh);
+        await syncWithCloud(fresh, false);
+        return true;
+      };
+
+      try {
+        const result = await withSyncLock(async () => {
+          const flushed = await flushPendingOps(cfg);
+          return { flushed, data: flushed.unauthorized ? null : await fetchBootstrap(cfg) };
+        });
+        if (!result.data) {
+          if (!(await reauth())) reportFlush(result.flushed);
+          return;
+        }
+
+        const { data } = result;
+        setState((prev) => {
+          const thumbs = new Map(prev.garments.map((g) => [g.thumbFileId, g.thumbUrl]));
+          const snapshot: ClosetState = {
+            ...prev,
+            garments: data.items.map((g) => ({
+              ...g,
+              thumbUrl: (g.thumbFileId && thumbs.get(g.thumbFileId)) || '',
+            })),
+            outfits: data.outfits,
+            wearLogs: data.wearLogs,
+            styleRequests: data.styleRequests,
+            lastSyncedAt: data.serverTime,
+          };
+          return applyPendingOps(snapshot, loadPendingOps());
+        });
+        reportFlush({ ...result.flushed, remaining: loadPendingOps() });
+        await hydrateThumbnails(cfg, data.items, applyThumbs);
+      } catch (err) {
+        const code = (err as Error & { code?: string })?.code;
+        try {
+          if (code === 'UNAUTHORIZED' && (await reauth())) return;
+        } catch {
+          // Fall through and show the original error
+        }
+        setSyncError(err instanceof Error ? err.message : 'Sync failed');
+        setSyncStatus(code === 'UNAUTHORIZED' || navigator.onLine ? 'error' : 'offline');
+      }
+    },
+    [applyThumbs, reportFlush, setState],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -188,6 +263,8 @@ export function App() {
       const tgInitData = getTelegramInitData();
 
       if (existing?.sessionToken) {
+        // Cached images first, so the closet is usable before (or without) the network
+        void hydrateCachedThumbnails(stateRef.current.garments).then(applyThumbs);
         await syncWithCloud(existing);
         return;
       }
@@ -210,15 +287,26 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [apiUrlHint, syncWithCloud]);
+  }, [apiUrlHint, applyThumbs, syncWithCloud]);
 
+  // Catch up when the connection returns, or when the app is reopened after a while
   useEffect(() => {
     if (!cloudConfig) return;
-    const onOnline = () => {
-      void syncWithCloud(cloudConfig);
+    let hiddenAt = 0;
+    const onOnline = () => void syncWithCloud(cloudConfig);
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        hiddenAt = Date.now();
+      } else if (loadPendingOps().length > 0 || Date.now() - hiddenAt > 60_000) {
+        void syncWithCloud(cloudConfig);
+      }
     };
     window.addEventListener('online', onOnline);
-    return () => window.removeEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [cloudConfig, syncWithCloud]);
 
   useEffect(() => {
@@ -230,7 +318,7 @@ export function App() {
       if (!cancelled && url) {
         setHighResUrls((prev) => ({ ...prev, [selectedId]: url }));
       }
-    });
+    }).catch(() => undefined); // offline: the thumbnail stays up
     return () => {
       cancelled = true;
     };
@@ -239,25 +327,14 @@ export function App() {
   const queueCloudOp = useCallback(
     (op: PendingOperation) => {
       if (!cloudConfig) return;
-      setPendingOps((prev) => {
-        const next = enqueuePendingOp(prev, op);
-        savePendingOps(next);
-        return next;
-      });
-      void flushPendingOps(cloudConfig).then((res) => {
-        setPendingOps(res.remaining);
-        if (res.unauthorized) {
-          setSyncStatus('error');
-          setSyncError('Session expired. Unlock again to resume syncing.');
-        } else if (res.remaining.length === 0) {
-          setSyncStatus('synced');
-          setSyncError(null);
-        } else {
-          setSyncStatus(navigator.onLine ? 'error' : 'offline');
-        }
+      setPendingOps(persistPendingOp(op));
+      setSyncStatus('syncing');
+      void withSyncLock(() => flushPendingOps(cloudConfig)).then((res) => {
+        if (res.unauthorized) void syncWithCloud(cloudConfig);
+        else reportFlush(res);
       });
     },
-    [cloudConfig],
+    [cloudConfig, reportFlush, syncWithCloud],
   );
 
   const activePool = useMemo(
@@ -357,13 +434,18 @@ export function App() {
     (item: Garment) => {
       triggerHaptic('light');
       const wornAt = new Date().toISOString();
+      const wornOn = toLocalDateString();
       setState((prev) => {
-        const res = logWearState(prev, item.id, wornAt);
+        const res = logWearState(prev, item.id, wornAt, undefined, wornOn);
         if (!res) return prev;
+        if (res.deduplicated) {
+          showToast({ message: `${item.name} already logged today` });
+          return prev;
+        }
         queueCloudOp({
           id: makeId(),
           type: 'wear.log',
-          payload: { logId: res.logEntry.id, itemId: item.id, wornAt },
+          payload: { logId: res.logEntry.id, itemId: item.id, wornAt, wornOn },
           createdAt: wornAt,
         });
         showToast({
@@ -458,28 +540,25 @@ export function App() {
     [queueCloudOp, showToast],
   );
 
-  const handleReorder = useCallback(
-    (itemId: string, direction: -1 | 1) => {
-      const ids = flatVisible.map((g) => g.id);
+  const handleTogglePin = useCallback(
+    (item: Garment) => {
+      triggerHaptic('light');
       setState((prev) => {
-        const next = reorderInSection(prev, ids, itemId, direction);
-        const orders = ids.map((id) => {
-          const found = next.garments.find((g) => g.id === id);
-          return {
-            id,
-            manualOrder: typeof found?.manualOrder === 'number' ? found.manualOrder : null,
-          };
-        });
+        const res = togglePinGarmentState(prev, item.id);
+        if (!res) return prev;
         queueCloudOp({
           id: makeId(),
-          type: 'item.reorder',
-          payload: { orders },
+          type: 'item.update',
+          payload: { itemId: item.id, patch: { pinned: res.nextPinned } },
           createdAt: new Date().toISOString(),
         });
-        return next;
+        showToast({
+          message: res.nextPinned ? `Pinned ${item.name} to front` : `Unpinned ${item.name}`,
+        });
+        return res.nextState;
       });
     },
-    [flatVisible, queueCloudOp],
+    [queueCloudOp, showToast],
   );
 
   const handleResetOrder = useCallback(() => {
@@ -584,13 +663,14 @@ export function App() {
     ) => {
       if (cloudConfig && !forceLocal) {
         try {
-          const req = await createStyleRequestCloud(cloudConfig, prompt, weather, skipAi);
+          const effectiveSkipAi = skipAi || cloudConfig.styleMode === 'queue';
+          const req = await createStyleRequestCloud(cloudConfig, makeId(), prompt, weather, effectiveSkipAi);
           setState((prev) => upsertStyleRequestState(prev, req));
           showToast({
             message:
               req.status === 'done'
                 ? 'Styled 3 looks from your closet'
-                : 'Queued request for Antigravity',
+                : 'Request saved — preparing your looks',
           });
           return;
         } catch (err) {
@@ -655,7 +735,7 @@ export function App() {
   );
 
   const handleWearSuggestion = useCallback(
-    (suggestion: StyleOutfitSuggestion) => {
+    (suggestion: StyleOutfitSuggestion, wornOn: string = toLocalDateString()) => {
       const now = new Date().toISOString();
       const items = suggestion.itemIds
         .map((id) => state.garments.find((g) => g.id === id))
@@ -674,7 +754,7 @@ export function App() {
       };
       setState((prev) => {
         const withOutfit = upsertOutfitState(prev, outfit);
-        const res = logOutfitWearState(withOutfit, outfit.id, now);
+        const res = logOutfitWearState(withOutfit, outfit.id, now, undefined, wornOn);
         if (!res) return withOutfit;
         queueCloudOp({
           id: makeId(),
@@ -688,6 +768,7 @@ export function App() {
           payload: {
             outfitId: outfit.id,
             wornAt: now,
+            wornOn,
             entries: res.undo.entries.map((e) => ({ logId: e.logId, itemId: e.itemId })),
           },
           createdAt: now,
@@ -696,7 +777,22 @@ export function App() {
           message: `Saved & logged “${outfit.name}”`,
           undoLabel: 'Undo',
           onUndo: () => {
-            setState((current) => undoOutfitWearState(current, res.undo));
+            setState((current) =>
+              deleteOutfitState(undoOutfitWearState(current, res.undo), outfit.id),
+            );
+            const at = new Date().toISOString();
+            queueCloudOp({
+              id: makeId(),
+              type: 'outfit.wearUndo',
+              payload: res.undo,
+              createdAt: at,
+            });
+            queueCloudOp({
+              id: makeId(),
+              type: 'outfit.delete',
+              payload: { outfitId: outfit.id },
+              createdAt: at,
+            });
           },
         });
         return res.nextState;
@@ -708,12 +804,16 @@ export function App() {
   const handleExportBackup = useCallback(async () => {
     setExportLabel('Exporting…');
     try {
-      const { filename, fileCount } = await exportClosetBackupZip(
+      const { filename, fileCount, missingImages } = await exportClosetBackupZip(
         state,
         cloudConfig,
         (msg) => setExportLabel(msg),
       );
-      showToast({ message: `Exported ${filename} (${fileCount} files)` });
+      showToast({
+        message: missingImages
+          ? `Exported, but ${missingImages} images could not be fetched. Try again online.`
+          : `Exported ${filename} (${fileCount} files)`,
+      });
     } catch (err) {
       showToast({
         message: err instanceof Error ? err.message : 'Backup export failed',
@@ -753,6 +853,13 @@ export function App() {
   );
 
   const handleDisconnectCloud = useCallback(() => {
+    const unsent = loadPendingOps().length;
+    if (
+      unsent > 0 &&
+      !window.confirm(`${unsent} change(s) have not reached your Sheet and will be lost. Disconnect?`)
+    ) {
+      return;
+    }
     saveCloudConfig(null);
     clearPendingOps();
     clearApiUrlHint();
@@ -763,8 +870,9 @@ export function App() {
     setSyncStatus('local');
     setSyncError(null);
     setCloudModalOpen(false);
-    setState((prev) => (prev.garments.length === 0 ? restoreDemoState(prev) : prev));
-    showToast({ message: 'Disconnected from cloud archive' });
+    setSelectedId(null);
+    setState(() => defaultState()); // leave no wardrobe data behind on this device
+    showToast({ message: 'Disconnected. Your closet was removed from this device.' });
   }, [showToast]);
 
   return (
@@ -829,6 +937,16 @@ export function App() {
         </>
       )}
 
+      {activeView === 'today' && (
+        <TodayView
+          garments={state.garments}
+          wearLogs={state.wearLogs}
+          onWearLook={(s, wornOn) => handleWearSuggestion(s, wornOn)}
+          onSaveLook={handleSaveSuggestion}
+          onInspectGarment={(item) => setSelectedId(item.id)}
+        />
+      )}
+
       {activeView === 'outfits' && (
         <OutfitStudioView
           garments={state.garments}
@@ -885,9 +1003,8 @@ export function App() {
           onToggleOutfitTray={handleToggleOutfitTray}
           onToggleArchive={handleToggleArchive}
           onSaveEdit={handleSaveEdit}
-          onReorder={handleReorder}
-          onResetOrder={handleResetOrder}
-          hasManualOrder={hasManualOrder}
+          onTogglePin={handleTogglePin}
+          wornToday={isLoggedOnDay(state.wearLogs, selectedGarment.id, toLocalDateString())}
         />
       )}
 
@@ -900,6 +1017,15 @@ export function App() {
           pendingCount={pendingOps.length}
           lastSyncedAt={state.lastSyncedAt}
           isTelegram={isTelegramContext()}
+          onToggleStyleMode={() => {
+            if (!cloudConfig) return;
+            const nextCfg: CloudConfig = {
+              ...cloudConfig,
+              styleMode: cloudConfig.styleMode === 'queue' ? 'auto' : 'queue',
+            };
+            saveCloudConfig(nextCfg);
+            setCloudConfig(nextCfg);
+          }}
           onConnect={handleConnectCloud}
           onSyncNow={async () => {
             if (cloudConfig) await syncWithCloud(cloudConfig);

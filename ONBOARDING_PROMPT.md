@@ -3,7 +3,11 @@
 Copy the prompt below into an AI agent (**Antigravity**, **Claude Code**, **Cursor**, etc.) that has shell access and Google Drive/Sheets or browser tools. It will provision your own isolated Google Sheet & Drive backend, process your folder of garment photos into clean studio cutouts, and hand back your personal desktop and optional Telegram Mini App URLs — with zero shared backend and zero secrets committed to git.
 
 ```text
-Set up my own private instance of PJ's Closet from this repository, connected strictly to my own Google account (no shared backend, no secrets or personal data committed to git). Follow these steps in order and pause whenever human input or consent is required:
+Set up my own completely isolated, self-hosted instance of PJ's Closet — fork the repo to my own GitHub account (so I control the frontend code I run, with zero shared infrastructure) and connect it strictly to my own Google account. Follow these steps in order and pause whenever human input or consent is required:
+
+0. Fork & host my own copy
+   - Fork `https://github.com/careaimat/closet` to my own GitHub account, clone my fork locally, and enable GitHub Pages (`Settings -> Pages -> Source: GitHub Actions`).
+   - Remember my own Pages URL (`https://<my-github-user>.github.io/<my-repo>/`) for Step 5.
 
 1. Check environment & install studio cutout support
    - Verify Node.js 22+ and Python 3 + Pillow are installed.

@@ -4,6 +4,7 @@ import type { SyncStatus, WorkspaceView } from '../types/closet.ts';
 
 const WORKSPACE_VIEWS: { id: WorkspaceView; label: string }[] = [
   { id: 'archive', label: 'Archive' },
+  { id: 'today', label: 'Today' },
   { id: 'outfits', label: 'Outfits' },
   { id: 'style', label: 'Style me' },
   { id: 'history', label: 'History' },
@@ -201,9 +202,12 @@ export function Header({
           >
             <h1 className="brand-title">PJ’s Closet</h1>
           </button>
-          <div className="brand-meta">
-            <span className="tabular">{countLabel}</span>
-            <span aria-hidden="true">·</span>
+          <div
+            className="brand-meta"
+            data-attention={syncStatus === 'offline' || syncStatus === 'error' ? 'true' : undefined}
+          >
+            <span className="tabular brand-count">{countLabel}</span>
+            <span className="brand-count" aria-hidden="true">·</span>
             <button
               type="button"
               className="sync-status-btn"

@@ -306,12 +306,26 @@ export function createDemoSeed(): Garment[] {
 
   return rows.map((row) => {
     const [fbHex, fbLum] = fallbacks[row.slug] ?? ['#808080', 0.2];
+    const hasSeedLog = DEMO_LOG_ITEM_IDS.has(row.id);
     return {
       ...row,
+      acquiredOn: '2025-09-01',
+      initialWears: Math.max(0, row.wearCount - (hasSeedLog ? 1 : 0)),
       ...resolveAsset(row.slug, fbHex, fbLum),
     };
   });
 }
+
+const DEMO_LOG_ITEM_IDS = new Set([
+  'demo-charcoal-wool-overcoat',
+  'demo-espresso-merino-scarf',
+  'demo-ecru-cashmere-crewneck',
+  'demo-obsidian-leather-sneaker',
+  'demo-chalk-cotton-tee',
+  'demo-taupe-flannel-trousers',
+  'demo-bone-wool-overcoat',
+  'demo-ink-wool-trousers',
+]);
 
 export function createDemoOutfits(): Outfit[] {
   return [
@@ -370,46 +384,54 @@ export function createDemoWearLogs(): WearLogEntry[] {
       id: 'demo-log-1',
       itemId: 'demo-charcoal-wool-overcoat',
       wornAt: '2026-12-23T09:15:00.000Z',
+      wornOn: '2026-12-23',
       note: 'Morning commute',
     },
     {
       id: 'demo-log-2',
       itemId: 'demo-espresso-merino-scarf',
       wornAt: '2026-12-22T18:30:00.000Z',
+      wornOn: '2026-12-22',
     },
     {
       id: 'demo-log-3',
       itemId: 'demo-ecru-cashmere-crewneck',
       wornAt: '2026-12-21T11:00:00.000Z',
+      wornOn: '2026-12-21',
     },
     {
       id: 'demo-log-4',
       itemId: 'demo-obsidian-leather-sneaker',
       outfitId: 'demo-outfit-evening-tailoring',
       wornAt: '2026-12-20T19:10:00.000Z',
+      wornOn: '2026-12-20',
       note: 'Evening Tailoring',
     },
     {
       id: 'demo-log-5',
       itemId: 'demo-chalk-cotton-tee',
       wornAt: '2026-12-19T10:00:00.000Z',
+      wornOn: '2026-12-19',
     },
     {
       id: 'demo-log-6',
       itemId: 'demo-taupe-flannel-trousers',
       wornAt: '2026-12-17T09:00:00.000Z',
+      wornOn: '2026-12-17',
     },
     {
       id: 'demo-log-7',
       itemId: 'demo-bone-wool-overcoat',
       outfitId: 'demo-outfit-gallery-afternoon',
       wornAt: '2026-12-14T14:20:00.000Z',
+      wornOn: '2026-12-14',
       note: 'Gallery Afternoon',
     },
     {
       id: 'demo-log-8',
       itemId: 'demo-ink-wool-trousers',
       wornAt: '2026-12-12T19:00:00.000Z',
+      wornOn: '2026-12-12',
     },
   ];
 }

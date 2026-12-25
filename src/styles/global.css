@@ -1735,6 +1735,153 @@ body.modal-open {
   }
 }
 
+/* Today View */
+.today-wrap {
+  max-width: 920px;
+  margin: 0 auto;
+}
+
+.today-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 24px;
+}
+
+.today-date {
+  margin: 0 0 4px;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+
+.today-weather-area {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+
+.today-city-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  border-bottom: 1px solid var(--hairline-strong);
+  padding-bottom: 2px;
+}
+
+.today-city-btn:hover {
+  color: var(--ink);
+  border-bottom-color: var(--ink);
+}
+
+.today-city-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.today-city-input {
+  width: 150px;
+  border: 0;
+  border-bottom: 1px solid var(--ink);
+  background: transparent;
+  font-size: 13px;
+  padding: 2px 0;
+}
+
+.today-card {
+  display: grid;
+  grid-template-columns: 1.15fr 0.85fr;
+  gap: clamp(20px, 3vw, 40px);
+  align-items: center;
+}
+
+.today-stage {
+  position: relative;
+  background-color: var(--bg-elevated);
+  aspect-ratio: 4 / 3.6;
+  overflow: hidden;
+  touch-action: pan-y;
+}
+
+.today-pager {
+  position: absolute;
+  right: 14px;
+  bottom: 12px;
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background-color: rgba(242, 240, 236, 0.94);
+  padding: 2px 6px;
+  border-radius: 999px;
+}
+
+.today-pager-label {
+  font-size: 11px;
+  color: var(--ink-secondary);
+  padding-inline: 4px;
+}
+
+.today-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.today-nudge {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.today-actions {
+  display: flex;
+  gap: 10px;
+  padding-top: 8px;
+}
+
+.today-yesterday-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  padding-top: 4px;
+}
+
+@media (max-width: 767px) {
+  .today-weather-area {
+    align-items: flex-start;
+  }
+
+  .today-card {
+    grid-template-columns: 1fr;
+    gap: 18px;
+  }
+
+  /* Keep Wore it today immediately visible at the bottom of phone Item Card */
+  .item-detail-pane {
+    padding-bottom: 0;
+  }
+
+  .detail-actions-sticky {
+    position: sticky;
+    bottom: 0;
+    background-color: var(--bg);
+    border-top: 1px solid var(--hairline);
+    margin-inline: -20px;
+    padding: 12px 20px calc(16px + var(--safe-bottom));
+    z-index: 4;
+  }
+}
+
 /* Toast */
 .cloud-dialog {
   position: relative;
@@ -1880,6 +2027,26 @@ body.modal-open {
     display: none;
   }
 
+  /* Quiet while all is well; visible the moment something has not been saved */
+  .brand-meta[data-attention='true'] {
+    display: flex;
+    position: absolute;
+    top: 100%;
+    left: 0;
+    margin-top: 1px;
+    font-size: 10px;
+    line-height: 1.2;
+    white-space: nowrap;
+  }
+
+  .brand-count {
+    display: none;
+  }
+
+  .brand-group {
+    position: relative;
+  }
+
   .header-btn {
     padding: 0 8px;
     font-size: 11px;
@@ -2004,6 +2171,12 @@ body.modal-open {
     bottom: calc(18px + var(--safe-bottom));
     display: flex;
     justify-content: center;
+  }
+
+  /* The item card keeps its actions at the bottom, so its toast goes to the top */
+  body.modal-open .toast-region {
+    top: calc(12px + var(--safe-top));
+    bottom: auto;
   }
 
   .toast-bar {

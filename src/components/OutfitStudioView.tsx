@@ -104,13 +104,65 @@ export function OutfitStudioView({
     [garments],
   );
 
-  const [editing, setEditing] = useState(false);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [name, setName] = useState('');
-  const [notes, setNotes] = useState('');
-  const [canvas, setCanvas] = useState<CanvasItemPlacement[]>([]);
+const DRAFT_STORAGE_KEY = 'pjs-closet-canvas-draft-v1';
+
+  const [editing, setEditing] = useState<boolean>(() => {
+    try {
+      const saved = sessionStorage.getItem(DRAFT_STORAGE_KEY);
+      return Boolean(saved);
+    } catch {
+      return false;
+    }
+  });
+  const [editingId, setEditingId] = useState<string | null>(() => {
+    try {
+      const d = JSON.parse(sessionStorage.getItem(DRAFT_STORAGE_KEY) ?? 'null');
+      return d?.editingId ?? null;
+    } catch {
+      return null;
+    }
+  });
+  const [name, setName] = useState<string>(() => {
+    try {
+      const d = JSON.parse(sessionStorage.getItem(DRAFT_STORAGE_KEY) ?? 'null');
+      return d?.name ?? '';
+    } catch {
+      return '';
+    }
+  });
+  const [notes, setNotes] = useState<string>(() => {
+    try {
+      const d = JSON.parse(sessionStorage.getItem(DRAFT_STORAGE_KEY) ?? 'null');
+      return d?.notes ?? '';
+    } catch {
+      return '';
+    }
+  });
+  const [canvas, setCanvas] = useState<CanvasItemPlacement[]>(() => {
+    try {
+      const d = JSON.parse(sessionStorage.getItem(DRAFT_STORAGE_KEY) ?? 'null');
+      return Array.isArray(d?.canvas) ? d.canvas : [];
+    } catch {
+      return [];
+    }
+  });
   const [selectedCanvasId, setSelectedCanvasId] = useState<string | null>(null);
   const [pickerCategory, setPickerCategory] = useState<'All' | Category>('All');
+
+  useEffect(() => {
+    try {
+      if (editing) {
+        sessionStorage.setItem(
+          DRAFT_STORAGE_KEY,
+          JSON.stringify({ editingId, name, notes, canvas }),
+        );
+      } else {
+        sessionStorage.removeItem(DRAFT_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, [editing, editingId, name, notes, canvas]);
 
   const stageRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{
@@ -304,7 +356,7 @@ export function OutfitStudioView({
               {editingId ? 'Edit look' : 'Outfit canvas'}
             </h2>
             <p className="view-subtitle">
-              Drag to compose, pinch or adjust scale, and layer pieces from your active wardrobe.
+              Drag to compose, adjust scale, and layer pieces from your active wardrobe.
             </p>
           </div>
           <div className="studio-header-actions">

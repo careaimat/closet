@@ -4,6 +4,7 @@ interface TelegramWebApp {
   ready: () => void;
   expand: () => void;
   requestFullscreen?: () => void;
+  disableVerticalSwipes?: () => void;
   setHeaderColor?: (color: string) => void;
   setBackgroundColor?: (color: string) => void;
   BackButton?: {
@@ -23,6 +24,29 @@ declare global {
       WebApp?: TelegramWebApp;
     };
   }
+}
+
+const TELEGRAM_SCRIPT = 'https://telegram.org/js/telegram-web-app.js';
+
+/**
+ * Loads Telegram's script only when Telegram opened the page, and never waits long for it:
+ * in a plain browser tab it is unused, and a blocked telegram.org would leave a blank page.
+ */
+export async function loadTelegramScript(timeoutMs = 4000): Promise<void> {
+  let launched = /tgWebApp/.test(window.location.hash);
+  try {
+    launched ||= /tgWebApp/.test(sessionStorage.getItem('__telegram__initParams') ?? '');
+  } catch {
+    // Storage blocked: rely on the hash
+  }
+  if (!launched) return;
+  await new Promise<void>((resolve) => {
+    const script = document.createElement('script');
+    script.src = TELEGRAM_SCRIPT;
+    script.onload = script.onerror = () => resolve();
+    window.setTimeout(resolve, timeoutMs);
+    document.head.appendChild(script);
+  });
 }
 
 function getWebApp(): TelegramWebApp | null {
@@ -50,6 +74,8 @@ export function initTelegram(): void {
     wa.ready();
     wa.expand();
     wa.requestFullscreen?.();
+    // Otherwise dragging a garment down the outfit canvas minimizes the whole app
+    wa.disableVerticalSwipes?.();
     wa.setHeaderColor?.('#F2F0EC');
     wa.setBackgroundColor?.('#F2F0EC');
   } catch {

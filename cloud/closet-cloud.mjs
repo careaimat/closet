@@ -76,65 +76,6 @@ function readJsonFile(p) {
   return JSON.parse(fs.readFileSync(path.resolve(p), 'utf8'));
 }
 
-function scoreDuplicate(candidate, existing) {
-  const norm = (v) => String(v ?? '').trim().toLowerCase();
-  const tokens = (s) =>
-    new Set(
-      norm(s)
-        .split(/[^a-z0-9]+/)
-        .filter((t) => t.length >= 3),
-    );
-  const matches = [];
-  for (const item of existing) {
-    if (item.archived) continue;
-    let score = 0;
-    const reasons = [];
-    if (norm(item.category) === norm(candidate.category)) {
-      score += 20;
-      if (norm(item.subcategory) === norm(candidate.subcategory)) {
-        score += 25;
-        reasons.push(`Same category & section (${item.category} · ${item.subcategory})`);
-      }
-    }
-    const sameColor = candidate.color && norm(item.color) === norm(candidate.color);
-    const hasLum = typeof candidate.dominantLuminance === 'number' && Number.isFinite(candidate.dominantLuminance);
-    if (sameColor) {
-      score += 30;
-      reasons.push(`Matching color (${item.color})`);
-    } else if (hasLum && Math.abs(Number(item.dominantLuminance) - candidate.dominantLuminance) <= 0.08) {
-      score += 22;
-      reasons.push(`Close tone (L ${candidate.dominantLuminance.toFixed(2)} vs ${Number(item.dominantLuminance).toFixed(2)})`);
-    }
-    if (candidate.brand && norm(item.brand) === norm(candidate.brand)) {
-      score += 15;
-      reasons.push(`Matching brand (${item.brand})`);
-    }
-    if (candidate.name) {
-      const a = tokens(candidate.name);
-      const b = tokens(item.name);
-      if (a.size && b.size) {
-        let shared = 0;
-        for (const t of a) if (b.has(t)) shared++;
-        if (shared / Math.min(a.size, b.size) >= 0.5) {
-          score += 15;
-          reasons.push(`Similar title (${item.name})`);
-        }
-      }
-    }
-    if (score >= 65) {
-      matches.push({
-        id: item.id,
-        name: item.name,
-        brand: item.brand,
-        color: item.color,
-        score: Math.min(100, score),
-        reasons,
-      });
-    }
-  }
-  return matches.sort((a, b) => b.score - a.score);
-}
-
 async function loadLocalDemoItems() {
   const seedPath = path.join(ROOT, 'src', 'data', 'demoSeed.ts');
   const metricsPath = path.join(ROOT, 'src', 'data', 'cutoutMetrics.json');
@@ -166,9 +107,10 @@ Usage:
   node cloud/closet-cloud.mjs ping
   node cloud/closet-cloud.mjs list [--archived] [--json]
   node cloud/closet-cloud.mjs check-dup --category <cat> --subcategory <sub> --color <color> [--luminance <0..1>] [--brand <brand>] [--name <name>] [--local-demo]
-  node cloud/closet-cloud.mjs add --meta-file <item.json> --thumb <thumb.webp> --full <full.webp>
+  node cloud/closet-cloud.mjs add --meta-file <item.json> --thumb <thumb.webp> --full <full.webp> [--original <raw.jpg>]
   node cloud/closet-cloud.mjs update <id> --meta-file <patch.json>
-  node cloud/closet-cloud.mjs wear <id> [--note "..."]
+  node cloud/closet-cloud.mjs wear <id> [--note "..."] [--day YYYY-MM-DD]
+  node cloud/closet-cloud.mjs restore --backup <backup.zip-or-dir>
   node cloud/closet-cloud.mjs style pending
   node cloud/closet-cloud.mjs style answer <request-id> --file <outfits.json>
   node cloud/closet-cloud.mjs acquisitions list [--status suggested|saved|dismissed|bought]
@@ -226,10 +168,42 @@ async function main() {
       dominantLuminance:
         flags.luminance !== undefined ? Number(flags.luminance) : undefined,
     };
-    const matches = scoreDuplicate(candidate, existing);
+    // Same scorer as the app, so the two cannot drift apart
+    const { findLikelyDuplicates } = await import('../src/lib/duplicates.ts');
+    const matches = findLikelyDuplicates(candidate, existing).map(({ item, score, reasons }) => ({
+      id: item.id,
+      name: item.name,
+      brand: item.brand,
+      color: item.color,
+      score,
+      reasons,
+    }));
     console.log(JSON.stringify({ ok: true, source: flags['local-demo'] ? 'local-demo' : 'cloud', matches }, null, 2));
     return;
   }
+
+function localDay(date = new Date()) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+/** Reads an uncompressed (STORE) .zip produced by backupExport.ts into a Map<name, Buffer>. */
+function readStoreZip(zipPath) {
+  const buf = fs.readFileSync(zipPath);
+  const files = new Map();
+  let off = 0;
+  while (off + 30 <= buf.length && buf.readUInt32LE(off) === 0x04034b50) {
+    const method = buf.readUInt16LE(off + 8);
+    const compSize = buf.readUInt32LE(off + 18);
+    const nameLen = buf.readUInt16LE(off + 26);
+    const extraLen = buf.readUInt16LE(off + 28);
+    const name = buf.subarray(off + 30, off + 30 + nameLen).toString('utf8');
+    const dataStart = off + 30 + nameLen + extraLen;
+    if (method !== 0) throw new Error(`Unsupported ZIP compression method (${method}) for ${name}. Extract the folder first.`);
+    files.set(name, buf.subarray(dataStart, dataStart + compSize));
+    off = dataStart + compSize;
+  }
+  return files;
+}
 
   if (cmd === 'add') {
     if (!flags['meta-file'] || !flags.thumb || !flags.full) {
@@ -238,15 +212,70 @@ async function main() {
     const meta = readJsonFile(flags['meta-file']);
     const thumbBase64 = fs.readFileSync(path.resolve(flags.thumb)).toString('base64');
     const fullBase64 = fs.readFileSync(path.resolve(flags.full)).toString('base64');
+    const extra = { thumbBase64, fullBase64 };
+    if (flags.original && fs.existsSync(path.resolve(flags.original))) {
+      extra.originalBase64 = fs.readFileSync(path.resolve(flags.original)).toString('base64');
+      extra.originalExt = path.extname(flags.original).replace(/^\./, '') || 'jpg';
+    }
     const item = {
       id: meta.id || crypto.randomUUID(),
+      acquiredOn: meta.acquiredOn || localDay(),
+      initialWears: Number(meta.initialWears || 0),
       ...meta,
       isDemo: false,
       archived: Boolean(meta.archived),
       wearCount: Number(meta.wearCount || 0),
     };
-    const res = await callApi('item.upsert', { item, thumbBase64, fullBase64 });
+    const res = await callApi('item.upsert', { item, ...extra });
     console.log(JSON.stringify({ ok: true, item: res.item }, null, 2));
+    return;
+  }
+
+  if (cmd === 'restore') {
+    if (!flags.backup) throw new Error('restore requires --backup <backup.zip-or-dir>');
+    const target = path.resolve(flags.backup);
+    const stat = fs.statSync(target);
+    let getFile;
+    if (stat.isDirectory()) {
+      getFile = (name) => {
+        const p = path.join(target, name);
+        return fs.existsSync(p) ? fs.readFileSync(p) : null;
+      };
+    } else {
+      const map = readStoreZip(target);
+      getFile = (name) => map.get(name) ?? null;
+    }
+    const backupBuf = getFile('closet-backup.json');
+    if (!backupBuf) throw new Error('Backup is missing closet-backup.json');
+    const payload = JSON.parse(backupBuf.toString('utf8'));
+    let itemsRestored = 0, outfitsRestored = 0, logsRestored = 0;
+
+    for (const g of payload.garments || []) {
+      const thumbBuf = getFile(`images/${g.slug}-thumb.webp`);
+      const fullBuf = getFile(`images/${g.slug}-full.webp`);
+      await callApi('item.upsert', {
+        item: g,
+        thumbBase64: thumbBuf ? thumbBuf.toString('base64') : undefined,
+        fullBase64: fullBuf ? fullBuf.toString('base64') : undefined,
+      });
+      itemsRestored++;
+    }
+    for (const o of payload.outfits || []) {
+      await callApi('outfit.upsert', { outfit: o });
+      outfitsRestored++;
+    }
+    for (const l of payload.wearLogs || []) {
+      await callApi('wear.log', {
+        logId: l.id,
+        itemId: l.itemId,
+        outfitId: l.outfitId || '',
+        wornAt: l.wornAt,
+        wornOn: l.wornOn || String(l.wornAt || '').slice(0, 10),
+        note: l.note || '',
+      });
+      logsRestored++;
+    }
+    console.log(JSON.stringify({ ok: true, itemsRestored, outfitsRestored, logsRestored }, null, 2));
     return;
   }
 
@@ -264,10 +293,12 @@ async function main() {
   if (cmd === 'wear') {
     const id = positionals[1];
     if (!id) throw new Error('wear requires <id>');
+    const wornAt = new Date().toISOString();
     const res = await callApi('wear.log', {
       logId: crypto.randomUUID(),
       itemId: id,
-      wornAt: new Date().toISOString(),
+      wornAt,
+      wornOn: flags.day ? String(flags.day) : localDay(),
       note: flags.note ? String(flags.note) : '',
     });
     console.log(JSON.stringify(res, null, 2));

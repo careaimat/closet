@@ -30,7 +30,7 @@ export function GarmentGrid({
         <div className="empty-state">
           <h2 className="empty-title">The archive is empty.</h2>
           <p className="empty-body">
-            Your demo pieces have been cleared. Phase 2 connects the Antigravity ingestion skill to publish your real wardrobe straight into this gallery.
+            Your demo pieces have been cleared. Send garment photos to your agent to publish your real wardrobe straight into this gallery.
           </p>
           <button
             type="button"
@@ -101,7 +101,7 @@ export function GarmentGrid({
               >
                 <div className="garment-stage" data-scale={getScalePreset(item)}>
                   <img
-                    src={item.thumbUrl}
+                    src={item.thumbUrl || undefined}
                     alt={item.name}
                     className="garment-img"
                     data-high-lum={item.dominantLuminance >= 0.72 ? 'true' : undefined}

@@ -6,19 +6,53 @@ import {
   type SortMode,
 } from '../types/closet.ts';
 
-const SIX_MONTHS_MS = 183 * 24 * 60 * 60 * 1000;
+const SIX_MONTHS_DAYS = 183;
+
+export function toLocalDateString(date: Date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function yesterdayLocalDateString(now: Date = new Date()): string {
+  const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  return toLocalDateString(d);
+}
+
+function parseCalendarDayMs(value: string): number | null {
+  const m = value.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) {
+    return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  }
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return null;
+  return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+}
+
+function calendarDayDiff(fromStr: string, now: Date = new Date()): number | null {
+  const fromMs = parseCalendarDayMs(fromStr);
+  if (fromMs === null) return null;
+  const todayMs = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  return Math.max(0, Math.round((todayMs - fromMs) / (24 * 60 * 60 * 1000)));
+}
 
 export function isUnwornSixMonths(garment: Garment, now: Date = new Date()): boolean {
-  if (garment.archived) return false;
-  if (!garment.lastWorn) return true;
-  const wornTime = new Date(garment.lastWorn).getTime();
-  if (Number.isNaN(wornTime)) return true;
-  return now.getTime() - wornTime >= SIX_MONTHS_MS;
+  if (garment.archived || garment.deletedAt) return false;
+  const reference = garment.lastWorn || garment.acquiredOn || garment.createdAt;
+  if (!reference) return false;
+  const days = calendarDayDiff(reference, now);
+  if (days === null) return false;
+  return days >= SIX_MONTHS_DAYS;
 }
 
 export function sortGarments(items: Garment[], mode: SortMode = 'luminance'): Garment[] {
   return [...items].sort((a, b) => {
     if (mode === 'luminance') {
+      const aPinned = Boolean(a.pinned);
+      const bPinned = Boolean(b.pinned);
+      if (aPinned !== bPinned) return aPinned ? -1 : 1;
+
       const aHasManual = typeof a.manualOrder === 'number';
       const bHasManual = typeof b.manualOrder === 'number';
       if (aHasManual && bHasManual && a.manualOrder !== b.manualOrder) {
@@ -161,7 +195,8 @@ export function getScalePreset(item: Garment): string {
 
 export function formatShortDate(iso: string | null): string {
   if (!iso) return 'Never worn';
-  const d = new Date(iso);
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const d = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(iso);
   if (Number.isNaN(d.getTime())) return '—';
   return d.toLocaleDateString('en-US', {
     month: 'short',
@@ -172,9 +207,8 @@ export function formatShortDate(iso: string | null): string {
 
 export function daysSinceLabel(iso: string | null, now: Date = new Date()): string {
   if (!iso) return 'Unworn';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  const days = Math.max(0, Math.floor((now.getTime() - d.getTime()) / (24 * 60 * 60 * 1000)));
+  const days = calendarDayDiff(iso, now);
+  if (days === null) return '';
   if (days === 0) return 'Today';
   if (days === 1) return 'Yesterday';
   if (days < 30) return `${days}d ago`;
