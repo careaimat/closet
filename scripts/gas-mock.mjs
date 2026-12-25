@@ -8,8 +8,10 @@ const toBuf = (v) => (typeof v === 'string' ? Buffer.from(v, 'utf8') : Buffer.fr
 // Sheets' "automatic" format coercion for user-entered looking strings (subset).
 function coerce(v, fmt) {
   if (typeof v !== 'string') return v;
-  if (fmt === '@') return v;
+  // Seen on the real service: formulas run even in text-formatted cells
+  if (v[0] === "'") return v.slice(1);
   if (v[0] === '=' ) return '#FORMULA(' + v + ')';
+  if (fmt === '@') return v;
   if (/^-?\d+(\.\d+)?$/.test(v)) return Number(v);
   const m = v.match(/^(\d{1,2})[-/](\d{1,2})$/);
   if (m && +m[1] <= 12 && +m[2] <= 31) return new Date(2026, +m[1] - 1, +m[2]);

@@ -1515,6 +1515,12 @@ function readTable_(name) {
     .map(function (r) { return rowObject_(headers, r); });
 }
 
+function literal_(v) {
+  // Text format alone does not stop "=..." from running as a formula; a leading apostrophe
+  // does, and Sheets drops it again when the cell is read.
+  return typeof v === 'string' && /^[='+]/.test(v) ? "'" + v : v;
+}
+
 /**
  * Writes whole rows with text columns forced to plain text, so Sheets cannot turn
  * a size like "10-12" into a date, "032" into 32, or a note starting with "=" into a formula.
@@ -1529,7 +1535,7 @@ function writeRows_(sheet, headers, rowIndex, rows) {
   sheet
     .getRange(rowIndex, 1, rows.length, headers.length)
     .setNumberFormats(rows.map(function () { return formats; }))
-    .setValues(rows);
+    .setValues(rows.map(function (row) { return row.map(literal_); }));
 }
 
 /** Older rows may hold real Date cells where Sheets coerced the text. */

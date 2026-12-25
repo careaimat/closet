@@ -15,7 +15,7 @@ const seed = (be, item = {}) =>
 const items = (be) => be.cli('bootstrap').items;
 
 // Text stays text
-for (const size of ['10-12', '032', '=1+1']) {
+for (const size of ['10-12', '032', '=1+1', '+1', "'s"]) {
   const be = makeBackend(CODE);
   seed(be, { size });
   assert.equal(items(be)[0].size, size);
