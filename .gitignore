@@ -28,3 +28,7 @@ Thumbs.db
 
 # External review artifacts
 Claude outputs/
+
+# Local Google Apps Script CLI config (contains personal scriptId / tokens)
+.clasp.json
+.clasprc.json
