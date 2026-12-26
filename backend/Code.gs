@@ -56,6 +56,8 @@ const SHEET_SCHEMAS = {
     'initial_wears',
     'acquired_on',
     'deleted_at',
+    // Added in v4 (append-only so existing rows never shift)
+    'external_image_url',
   ],
   Outfits: [
     'id',
@@ -96,6 +98,13 @@ const SHEET_SCHEMAS = {
     'checked_at',
     'created_at',
     'updated_at',
+    // Added in v4 (append-only so existing rows never shift)
+    'material',
+    'quality_note',
+    'sizes_available',
+    'gap_key',
+    'marketplace_tier',
+    'bought_item_id',
   ],
   Preferences: ['key', 'value', 'updated_at'],
 };
@@ -112,7 +121,7 @@ const NON_TEXT_COLUMNS = [
   'original_price',
 ];
 
-const SCHEMA_VERSION = '3';
+const SCHEMA_VERSION = '4';
 const MAX_WEEKLY_BACKUPS = 8;
 const BACKUP_PREFIX = "PJ's Closet Backup ";
 
@@ -244,6 +253,9 @@ function doPost(e) {
 
       case 'acquisitions.updateStatus':
         return jsonOut_(handleAcquisitionsUpdateStatus_(body));
+
+      case 'acquisitions.delete':
+        return jsonOut_(handleAcquisitionsDelete_(body));
 
       case 'preferences.get':
         return jsonOut_({ ok: true, preferences: readPreferences_() });
@@ -479,7 +491,8 @@ function handleBootstrap_() {
     .map(rowToStyleRequest_)
     .sort(function (a, b) { return b.createdAt.localeCompare(a.createdAt); })
     .slice(0, 20);
-  const acquisitionsCount = Math.max(0, getSheet_('Acquisitions').getLastRow() - 1);
+  const acquisitions = readTable_('Acquisitions').map(rowToAcquisition_);
+  const acquisitionsCount = acquisitions.length;
 
   return {
     ok: true,
@@ -487,6 +500,7 @@ function handleBootstrap_() {
     outfits: outfits,
     wearLogs: wearLogs,
     styleRequests: styleRequests,
+    acquisitions: acquisitions,
     outfitsCount: outfits.length,
     acquisitionsCount: acquisitionsCount,
     preferences: readPreferences_(),
@@ -623,6 +637,15 @@ function upsertItemLocked_(body) {
       originalFileId = saveWebpToDrive_(slug + '-original.' + ext, body.originalBase64, originalFileId, mime);
     }
 
+    const hasRealUpload = Boolean(body.thumbBase64 || body.fullBase64);
+    const externalImageUrl = hasRealUpload
+      ? ''
+      : item.externalImageUrl !== undefined
+        ? safeHttpUrl_(item.externalImageUrl)
+        : existing.external_image_url
+          ? safeHttpUrl_(existing.external_image_url)
+          : '';
+
     const rowObj = {
       id: id,
       slug: slug,
@@ -645,6 +668,7 @@ function upsertItemLocked_(body) {
       thumb_file_id: thumbFileId,
       full_file_id: fullFileId,
       original_file_id: originalFileId,
+      external_image_url: externalImageUrl,
       dominant_hex: String(item.dominantHex || existing.dominant_hex || '#808080'),
       dominant_luminance:
         item.dominantLuminance !== undefined
@@ -1281,6 +1305,17 @@ function handleAcquisitionsList_(body) {
   return { ok: true, acquisitions: items };
 }
 
+function safeHttpUrl_(value) {
+  const s = value === undefined || value === null ? '' : String(value).trim();
+  return /^https?:\/\//i.test(s) ? s : '';
+}
+
+function normalizeMarketplaceTier_(value) {
+  const v = String(value || '').toLowerCase().trim();
+  if (v === 'brand' || v === 'marketplace' || v === 'retail') return v;
+  return 'retail';
+}
+
 function handleAcquisitionsUpsert_(body) {
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
@@ -1296,24 +1331,59 @@ function handleAcquisitionsUpsert_(body) {
     const obj = {
       id: id,
       gap_reason: String(a.gapReason !== undefined ? a.gapReason : existing.gap_reason || ''),
-      name: String(a.name || existing.name || ''),
+      name: String(a.name !== undefined ? a.name : existing.name || ''),
       category: String(a.category || existing.category || 'Tops'),
-      subcategory: String(a.subcategory || existing.subcategory || ''),
-      brand: String(a.brand || existing.brand || ''),
-      shop_name: String(a.shopName || existing.shop_name || ''),
-      product_url: String(a.productUrl || existing.product_url || ''),
-      image_url: String(a.imageUrl || existing.image_url || ''),
-      price: a.price !== undefined && a.price !== null ? Number(a.price) : existing.price || '',
+      subcategory: String(a.subcategory !== undefined ? a.subcategory : existing.subcategory || ''),
+      brand: String(a.brand !== undefined ? a.brand : existing.brand || ''),
+      shop_name: String(a.shopName !== undefined ? a.shopName : existing.shop_name || ''),
+      product_url:
+        a.productUrl !== undefined
+          ? safeHttpUrl_(a.productUrl)
+          : safeHttpUrl_(existing.product_url),
+      image_url:
+        a.imageUrl !== undefined
+          ? safeHttpUrl_(a.imageUrl)
+          : safeHttpUrl_(existing.image_url),
+      price:
+        a.price !== undefined
+          ? a.price === null || a.price === ''
+            ? ''
+            : Number(a.price)
+          : existing.price !== undefined && existing.price !== ''
+            ? existing.price
+            : '',
       original_price:
-        a.originalPrice !== undefined && a.originalPrice !== null
-          ? Number(a.originalPrice)
-          : existing.original_price || '',
-      currency: String(a.currency || existing.currency || ''),
-      discount_note: String(a.discountNote || existing.discount_note || ''),
+        a.originalPrice !== undefined
+          ? a.originalPrice === null || a.originalPrice === ''
+            ? ''
+            : Number(a.originalPrice)
+          : existing.original_price !== undefined && existing.original_price !== ''
+            ? existing.original_price
+            : '',
+      currency: String(a.currency !== undefined ? a.currency : existing.currency || ''),
+      discount_note: String(a.discountNote !== undefined ? a.discountNote : existing.discount_note || ''),
       status: String(a.status || existing.status || 'suggested'),
       checked_at: String(a.checkedAt || existing.checked_at || now),
       created_at: existing.created_at ? String(existing.created_at) : now,
       updated_at: now,
+      material: String(a.material !== undefined ? a.material : existing.material || ''),
+      quality_note: String(a.qualityNote !== undefined ? a.qualityNote : existing.quality_note || ''),
+      sizes_available: String(
+        a.sizesAvailable !== undefined ? a.sizesAvailable : existing.sizes_available || '',
+      ),
+      gap_key: String(a.gapKey !== undefined ? a.gapKey : existing.gap_key || ''),
+      marketplace_tier:
+        a.marketplaceTier !== undefined
+          ? normalizeMarketplaceTier_(a.marketplaceTier)
+          : normalizeMarketplaceTier_(existing.marketplace_tier),
+      bought_item_id:
+        a.boughtItemId !== undefined
+          ? a.boughtItemId === null || a.boughtItemId === ''
+            ? ''
+            : String(a.boughtItemId)
+          : existing.bought_item_id
+            ? String(existing.bought_item_id)
+            : '',
     };
 
     const values = headers.map(function (h) { return obj[h]; });
@@ -1325,9 +1395,27 @@ function handleAcquisitionsUpsert_(body) {
 }
 
 function handleAcquisitionsUpdateStatus_(body) {
-  return handleAcquisitionsUpsert_({
-    acquisition: { id: body.id, status: body.status },
-  });
+  const acq = { id: body.id, status: body.status };
+  if (Object.prototype.hasOwnProperty.call(body, 'boughtItemId')) {
+    acq.boughtItemId = body.boughtItemId;
+  }
+  return handleAcquisitionsUpsert_({ acquisition: acq });
+}
+
+function handleAcquisitionsDelete_(body) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const id = String(body.id || '');
+    if (!id) return { ok: false, error: 'Missing acquisition id' };
+    const sheet = getSheet_('Acquisitions');
+    const found = findRowById_(sheet, SHEET_SCHEMAS.Acquisitions, id);
+    if (!found) return { ok: true, deleted: false };
+    sheet.deleteRow(found.rowIndex);
+    return { ok: true, deleted: true };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function readPreferences_() {
@@ -1618,6 +1706,7 @@ function rowToGarment_(r) {
     thumbFileId: thumbFileId || undefined,
     fullFileId: fullFileId || undefined,
     originalFileId: originalFileId || undefined,
+    externalImageUrl: r.external_image_url ? safeHttpUrl_(r.external_image_url) || undefined : undefined,
     dominantHex: String(r.dominant_hex || '#808080'),
     dominantLuminance: Number(r.dominant_luminance || 0.25),
     manualOrder: hasManual ? Number(manualRaw) : undefined,
@@ -1669,8 +1758,8 @@ function rowToAcquisition_(r) {
     subcategory: String(r.subcategory || ''),
     brand: String(r.brand || ''),
     shopName: String(r.shop_name || ''),
-    productUrl: String(r.product_url || ''),
-    imageUrl: String(r.image_url || ''),
+    productUrl: safeHttpUrl_(r.product_url),
+    imageUrl: safeHttpUrl_(r.image_url),
     price: r.price !== '' && r.price !== null && r.price !== undefined ? Number(r.price) : null,
     originalPrice:
       r.original_price !== '' && r.original_price !== null && r.original_price !== undefined
@@ -1682,6 +1771,12 @@ function rowToAcquisition_(r) {
     checkedAt: String(r.checked_at || ''),
     createdAt: String(r.created_at || ''),
     updatedAt: String(r.updated_at || ''),
+    material: String(r.material || ''),
+    qualityNote: String(r.quality_note || ''),
+    sizesAvailable: String(r.sizes_available || ''),
+    gapKey: String(r.gap_key || ''),
+    marketplaceTier: normalizeMarketplaceTier_(r.marketplace_tier),
+    boughtItemId: r.bought_item_id ? String(r.bought_item_id) : null,
   };
 }
 

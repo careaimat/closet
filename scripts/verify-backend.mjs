@@ -52,7 +52,7 @@ for (const size of ['10-12', '032', '=1+1', '+1', "'s"]) {
   assert.equal(items(be).length, 0);
   assert.equal(be.sheets.Items.rows.length, 2, 'Soft-delete keeps row in sheet');
   be.ctx.setupCloset();
-  assert.equal(String(be.cli('preferences.get').preferences.schema_version), '3');
+  assert.equal(String(be.cli('preferences.get').preferences.schema_version), '4');
   for (let i = 0; i < 10; i++) be.ctx.runWeeklyBackup();
   const liveBackups = Object.values(be.files).filter((f) => f.folderId === 'backups-folder' && !f.trashed);
   assert.equal(liveBackups.length, 8);
@@ -338,6 +338,131 @@ for (const size of ['10-12', '032', '=1+1', '+1', "'s"]) {
   assert.match(badRes.err, /not found in Sheet/);
   server.close();
   fs.rmSync(dir, { recursive: true });
+}
+
+// v4 Acquire: bootstrap returns acquisitions, CRUD + formula safety + boughtItemId clear + delete
+{
+  const be = makeBackend(CODE);
+  const up = be.cli('acquisitions.upsert', {
+    acquisition: {
+      id: 'a1',
+      gapReason: '=SUM(1,2)',
+      name: 'Charcoal Coat',
+      category: 'Outerwear',
+      subcategory: 'Coats',
+      brand: 'COS',
+      shopName: 'COS KZ',
+      productUrl: 'javascript:alert(1)',
+      imageUrl: 'https://example.com/coat.jpg',
+      price: 149000,
+      originalPrice: 189000,
+      currency: 'KZT',
+      discountNote: '+21% off',
+      material: '80% Wool',
+      qualityNote: 'Lined wool coat',
+      sizesAvailable: 'M, L',
+      gapKey: 'staple:WinterCoat',
+      marketplaceTier: 'retail',
+    },
+  });
+  assert.equal(up.ok, true);
+  assert.equal(up.acquisition.productUrl, '', 'Unsafe URL must be stripped');
+  assert.equal(up.acquisition.imageUrl, 'https://example.com/coat.jpg');
+  assert.equal(up.acquisition.gapReason, '=SUM(1,2)');
+  assert.equal(up.acquisition.discountNote, '+21% off');
+  assert.equal(up.acquisition.material, '80% Wool');
+  assert.equal(up.acquisition.marketplaceTier, 'retail');
+
+  be.cli('acquisitions.updateStatus', { id: 'a1', status: 'bought', boughtItemId: 'g-buy' });
+  let boot = be.cli('bootstrap');
+  assert.equal(boot.acquisitions.length, 1);
+  assert.equal(boot.acquisitions[0].status, 'bought');
+  assert.equal(boot.acquisitions[0].boughtItemId, 'g-buy');
+
+  be.cli('acquisitions.updateStatus', { id: 'a1', status: 'saved', boughtItemId: null });
+  boot = be.cli('bootstrap');
+  assert.equal(boot.acquisitions[0].status, 'saved');
+  assert.equal(boot.acquisitions[0].boughtItemId, null);
+
+  be.cli('acquisitions.delete', { id: 'a1' });
+  assert.equal(be.cli('bootstrap').acquisitions.length, 0);
+}
+
+// Placeholder garment stores externalImageUrl and clears it when real Drive cutout is uploaded
+{
+  const be = makeBackend(CODE);
+  be.cli('item.upsert', {
+    item: {
+      id: 'ph1',
+      name: 'Bought Coat',
+      category: 'Outerwear',
+      acquiredOn: '2026-12-26',
+      externalImageUrl: 'https://example.com/coat.jpg',
+    },
+  });
+  assert.equal(items(be)[0].externalImageUrl, 'https://example.com/coat.jpg');
+  be.cli('item.upsert', {
+    item: { id: 'ph1', name: 'Bought Coat', category: 'Outerwear' },
+    thumbBase64: 'dGh1bWI=',
+    fullBase64: 'ZnVsbA==',
+  });
+  const upgraded = items(be)[0];
+  assert.equal(upgraded.externalImageUrl, undefined, 'Real Drive upload must clear externalImageUrl');
+  assert.equal(upgraded.acquiredOn, '2026-12-26', 'Real upload must preserve acquiredOn');
+  assert.ok(upgraded.thumbFileId && upgraded.fullFileId);
+}
+
+// CLI `audit` + `acquisitions add` read-back check
+{
+  const be = makeBackend(CODE);
+  seed(be, { wearCount: 10, initialWears: 10 });
+  let hideAcq = false;
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      const parsed = JSON.parse(body);
+      const out = be.raw(parsed);
+      if (hideAcq && parsed.action === 'acquisitions.list') out.acquisitions = [];
+      res.end(JSON.stringify(out));
+    });
+  });
+  await new Promise((done) => server.listen(0, done));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'closet-acq-'));
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  for (const d of ['cloud', 'src']) fs.cpSync(path.join(root, d), path.join(dir, d), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'data'));
+  fs.writeFileSync(
+    path.join(dir, 'data', 'cloud.json'),
+    JSON.stringify({ apiUrl: `http://localhost:${server.address().port}`, apiToken: 'tok' }),
+  );
+  const picksPath = path.join(dir, 'picks.json');
+  fs.writeFileSync(picksPath, JSON.stringify([{ id: 'p1', name: 'Test Pick', category: 'Tops', productUrl: 'https://example.com/p', imageUrl: 'https://example.com/p.jpg' }]));
+  const runCli = (...args) => new Promise((done) => {
+    let out = '', err = '';
+    const p = spawn(process.execPath, ['--experimental-strip-types', path.join(dir, 'cloud/closet-cloud.mjs'), ...args]);
+    p.stdout.on('data', (c) => (out += c));
+    p.stderr.on('data', (c) => (err += c));
+    p.on('close', (code) => done({ code, out, err }));
+  });
+  const auditRes = await runCli('audit', '--json');
+  assert.equal(auditRes.code, 0, auditRes.err);
+  assert.ok(JSON.parse(auditRes.out).activeGaps.some((g) => g.key === 'backup:i1'));
+  const addOk = await runCli('acquisitions', 'add', '--file', picksPath);
+  assert.equal(addOk.code, 0, addOk.err);
+  assert.equal(JSON.parse(addOk.out).verified, true);
+  hideAcq = true;
+  const addFail = await runCli('acquisitions', 'add', '--file', picksPath);
+  assert.notEqual(addFail.code, 0, 'acquisitions add must fail if read-back misses item');
+  server.close();
+  fs.rmSync(dir, { recursive: true });
+}
+
+// CSP allows https: product preview images in Vite build config
+{
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const viteCfg = fs.readFileSync(path.join(root, 'vite.config.ts'), 'utf8');
+  assert.match(viteCfg, /img-src[^"]*https:/);
 }
 
 console.log('BACKEND CHECKS PASSED (Code.gs against in-memory Sheets and Drive)');

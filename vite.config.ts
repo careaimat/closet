@@ -8,7 +8,7 @@ const CSP = [
   "script-src 'self' https://telegram.org",
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "font-src 'self' https://fonts.gstatic.com",
-  "img-src 'self' blob: data:",
+  "img-src 'self' blob: data: https:",
   "connect-src 'self' blob: https://script.google.com https://script.googleusercontent.com https://api.open-meteo.com https://geocoding-api.open-meteo.com https://fonts.googleapis.com https://fonts.gstatic.com",
   "object-src 'none'",
   "base-uri 'none'",

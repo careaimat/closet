@@ -21,6 +21,8 @@ export type ViewLayout = 'continuous' | 'sectioned';
 
 export type AcquisitionStatus = 'suggested' | 'saved' | 'dismissed' | 'bought';
 
+export type MarketplaceTier = 'retail' | 'brand' | 'marketplace';
+
 export type SyncStatus = 'local' | 'syncing' | 'synced' | 'offline' | 'error';
 
 export interface WearLogEntry {
@@ -101,6 +103,7 @@ export interface Garment {
   thumbFileId?: string;
   fullFileId?: string;
   originalFileId?: string;
+  externalImageUrl?: string;
   dominantHex: string;
   dominantLuminance: number;
   manualOrder?: number;
@@ -134,6 +137,32 @@ export interface AcquisitionItem {
   checkedAt: string;
   createdAt: string;
   updatedAt: string;
+  material: string;
+  qualityNote: string;
+  sizesAvailable: string;
+  gapKey: string;
+  marketplaceTier: MarketplaceTier;
+  boughtItemId?: string | null;
+}
+
+export interface ManualWant {
+  id: string;
+  text: string;
+  category?: Category | '';
+  maxBudget?: number | null;
+  createdAt: string;
+}
+
+export interface WardrobeGap {
+  key: string;
+  kind: 'backup' | 'occasion' | 'staple';
+  priority: 'high' | 'medium' | 'low';
+  title: string;
+  reason: string;
+  evidence: string;
+  suggestedCategory: Category;
+  suggestedSubcategory?: string;
+  relatedItemId?: string;
 }
 
 export interface WardrobePreferences {
@@ -142,7 +171,42 @@ export interface WardrobePreferences {
   sizesByCategory: Partial<Record<Category, string>>;
   preferredShops: string[];
   budgetNotes: string;
+  qualityPriority: string;
+  mutedGapKeys: string[];
+  manualWants: ManualWant[];
 }
+
+export const DEFAULT_PREFERENCES: WardrobePreferences = {
+  city: 'Almaty',
+  currency: 'KZT',
+  sizesByCategory: {
+    Outerwear: 'M–L',
+    Tops: 'S–M',
+    Bottoms: '29–31',
+    Shoes: '',
+    Accessories: '',
+  },
+  preferredShops: [
+    'Massimo Dutti',
+    'Zara',
+    'Mango',
+    'COS',
+    'Arket',
+    'Uniqlo',
+    'Adidas',
+    'MSQ',
+    'AVVA',
+    'Tudors',
+    'Intertop.kz',
+    'Lamoda.kz',
+    'Kaspi.kz',
+  ],
+  budgetNotes: 'Flexible quality-per-tenge across tiers',
+  qualityPriority:
+    'Natural fibers first (high wool/cashmere/cotton/linen/real leather); reject 100% polyester or acrylic tops and coats unless technical outerwear.',
+  mutedGapKeys: [],
+  manualWants: [],
+};
 
 export interface CloudConfig {
   apiUrl: string;
@@ -244,6 +308,41 @@ export type PendingOperation =
         }[];
       };
       createdAt: string;
+    }
+  | {
+      id: string;
+      type: 'item.upsert';
+      payload: {
+        item: Garment;
+      };
+      createdAt: string;
+    }
+  | {
+      id: string;
+      type: 'acquisitions.upsert';
+      payload: {
+        acquisition: AcquisitionItem;
+      };
+      createdAt: string;
+    }
+  | {
+      id: string;
+      type: 'acquisitions.updateStatus';
+      payload: {
+        id: string;
+        status: AcquisitionStatus;
+        boughtItemId?: string | null;
+      };
+      createdAt: string;
+    }
+  | {
+      id: string;
+      type: 'preferences.set';
+      payload: {
+        key: string;
+        value: unknown;
+      };
+      createdAt: string;
     };
 
 export interface ClosetFilters {
@@ -262,6 +361,8 @@ export interface ClosetState {
   outfits: Outfit[];
   wearLogs: WearLogEntry[];
   styleRequests: StyleRequest[];
+  acquisitions: AcquisitionItem[];
+  preferences: WardrobePreferences;
   outfitTrayIds: string[];
   lastSyncedAt: string;
   demoWiped: boolean;

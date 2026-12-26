@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { CANVAS_DRAFT_KEY, makeId } from '../lib/closetStore.ts';
 import { daysSinceLabel } from '../lib/sorting.ts';
+import { resolveGarmentImage } from '../lib/gapEngine.ts';
 import { autoArrangeCanvas } from '../lib/styleEngine.ts';
 import {
   CATEGORIES,
@@ -56,12 +57,14 @@ export function FlatLayPreview({
                 : g.category === 'Tops'
                   ? 28
                   : 29;
+        const resolved = resolveGarmentImage(g);
         return (
           <img
             key={p.garmentId}
-            src={g.thumbUrl}
+            src={resolved.src || undefined}
             alt={g.name}
             className="flatlay-item-img"
+            referrerPolicy={resolved.isExternal ? 'no-referrer' : undefined}
             data-high-lum={g.dominantLuminance >= 0.72 ? 'true' : undefined}
             style={{
               left: `${p.x}%`,
@@ -444,9 +447,10 @@ export function OutfitStudioView({
                       onPointerCancel={handlePointerUp}
                     >
                       <img
-                        src={g.thumbUrl}
+                        src={resolveGarmentImage(g).src || undefined}
                         alt={g.name}
                         draggable={false}
+                        referrerPolicy={resolveGarmentImage(g).isExternal ? 'no-referrer' : undefined}
                         data-high-lum={g.dominantLuminance >= 0.72 ? 'true' : undefined}
                       />
                     </div>
@@ -584,8 +588,9 @@ export function OutfitStudioView({
                     aria-label={`${active ? 'Remove' : 'Add'} ${g.name}`}
                   >
                     <img
-                      src={g.thumbUrl}
+                      src={resolveGarmentImage(g).src || undefined}
                       alt={g.name}
+                      referrerPolicy={resolveGarmentImage(g).isExternal ? 'no-referrer' : undefined}
                       data-high-lum={g.dominantLuminance >= 0.72 ? 'true' : undefined}
                     />
                     {active && (

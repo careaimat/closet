@@ -151,12 +151,14 @@ export async function exportClosetBackupZip(
   const files: { name: string; data: Uint8Array }[] = [];
 
   const backupPayload = {
-    schemaVersion: 3,
+    schemaVersion: 4,
     exportedAt: new Date().toISOString(),
     garments: state.garments.map(({ thumbUrl: _t, fullUrl: _f, ...rest }) => rest),
     outfits: state.outfits,
     wearLogs: state.wearLogs,
     styleRequests: state.styleRequests,
+    acquisitions: state.acquisitions,
+    preferences: state.preferences,
   };
 
   files.push({
@@ -167,6 +169,10 @@ export async function exportClosetBackupZip(
   for (let i = 0; i < state.garments.length; i++) {
     const g = state.garments[i];
     onProgress?.(`Packing ${i + 1}/${state.garments.length}`);
+    // Placeholder garments bought via Acquire keep their externalImageUrl in JSON only
+    if (!g.thumbFileId && !g.fullFileId && g.externalImageUrl) {
+      continue;
+    }
     const thumbBytes = await resolveImageBytes(g.thumbFileId, g.thumbUrl, cloudConfig);
     // Slugs are not unique ("navy-tee" twice), so the id keeps files from overwriting each other
     const base = `images/${g.slug}--${g.id.slice(-8)}`;

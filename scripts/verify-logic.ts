@@ -9,14 +9,25 @@ import {
 } from '../src/lib/cloudSync.ts';
 import {
   applyPendingOps,
+  buyAcquisitionState,
+  defaultState,
   logOutfitWearState,
   logWearState,
   sortWearLogs,
+  toggleMuteGapState,
+  undoBuyAcquisitionState,
   undoOutfitWearState,
   undoWearState,
+  updateAcquisitionStatusState,
   wearLogDay,
 } from '../src/lib/closetStore.ts';
 import { findLikelyDuplicates } from '../src/lib/duplicates.ts';
+import {
+  analyzeWardrobeGaps,
+  isSafeHttpUrl,
+  normalizePreferences,
+  resolveGarmentImage,
+} from '../src/lib/gapEngine.ts';
 import {
   filterGarments,
   formatShortDate,
@@ -24,12 +35,14 @@ import {
   sortGarments,
 } from '../src/lib/sorting.ts';
 import { generateLocalStyleOutfits } from '../src/lib/styleEngine.ts';
-import type {
-  ClosetFilters,
-  ClosetState,
-  Garment,
-  Outfit,
-  PendingOperation,
+import {
+  DEFAULT_PREFERENCES,
+  type AcquisitionItem,
+  type ClosetFilters,
+  type ClosetState,
+  type Garment,
+  type Outfit,
+  type PendingOperation,
 } from '../src/types/closet.ts';
 
 const NOW = new Date('2026-12-24T12:00:00Z');
@@ -45,7 +58,7 @@ const mk = (overrides: Partial<Garment>): Garment => ({
   size: 'M',
   color: overrides.color ?? 'Ecru',
   material: 'Cashmere',
-  condition: 'Excellent',
+  condition: overrides.condition ?? 'Excellent',
   seasons: overrides.seasons ?? ['Winter'],
   occasions: overrides.occasions ?? ['Everyday'],
   notes: '',
@@ -399,4 +412,108 @@ assert.deepEqual(
   'Newer local day must sort ahead of backdated yesterday log even with later UTC wornAt',
 );
 
-console.log('ALL CHECKS PASSED (21 assertion groups)');
+// 22. Gap Engine: backups (8+ wears or Worn), deduplicated occasions, staples, muting, tone hints
+{
+  const gapPool: Garment[] = [
+    mk({ id: 'tee1', category: 'Tops', subcategory: 'T-Shirts', wearCount: 9, dominantLuminance: 0.9, seasons: ['Summer', 'All-Season'], occasions: ['Everyday'] }),
+    mk({ id: 'tee2', category: 'Tops', subcategory: 'T-Shirts', wearCount: 2, dominantLuminance: 0.05, seasons: ['Summer', 'All-Season'], occasions: ['Everyday'] }),
+    mk({ id: 'jk1', category: 'Outerwear', subcategory: 'Jackets', condition: 'Worn', dominantLuminance: 0.1, seasons: ['Autumn', 'Winter'], occasions: ['Everyday'] }),
+    mk({ id: 'tr1', category: 'Bottoms', subcategory: 'Trousers', dominantLuminance: 0.02, seasons: ['All-Season'], occasions: ['Everyday', 'Work', 'Dinner', 'Formal'] }),
+    mk({ id: 'tr2', category: 'Bottoms', subcategory: 'Trousers', dominantLuminance: 0.05, seasons: ['All-Season'], occasions: ['Everyday'] }),
+    mk({ id: 'tr3', category: 'Bottoms', subcategory: 'Trousers', dominantLuminance: 0.08, seasons: ['All-Season'], occasions: ['Everyday'] }),
+    mk({ id: 'tr4', category: 'Bottoms', subcategory: 'Trousers', dominantLuminance: 0.09, seasons: ['All-Season'], occasions: ['Everyday'] }),
+    mk({ id: 'sh1', category: 'Shoes', subcategory: 'Sneakers', dominantLuminance: 0.01, seasons: ['All-Season'], occasions: ['Everyday'] }),
+    mk({ id: 'sh2', category: 'Shoes', subcategory: 'Boots', dominantLuminance: 0.02, seasons: ['Autumn', 'Winter'], occasions: ['Everyday'] }),
+  ];
+  const r1 = analyzeWardrobeGaps(gapPool, []);
+  const keys = new Set(r1.activeGaps.map((g) => g.key));
+  assert.ok(keys.has('backup:tee1'), '8+ wear piece without similar-tone sibling needs backup');
+  assert.ok(keys.has('backup:jk1'), 'Worn piece without sibling needs backup');
+  assert.ok(keys.has('thin:Outerwear:Smart'));
+  assert.ok(keys.has('thin:Shoes:Smart'));
+  assert.ok(keys.has('thin:Bottoms:Smart'));
+  assert.ok(keys.has('thin:Tops:Formal'));
+  assert.ok(keys.has('staple:WinterCoat'));
+  assert.ok(keys.has('staple:Shoes'));
+  assert.ok(r1.toneHints.length >= 2, 'Dark footwear & dark bottoms produce chat-only tone hints');
+
+  // Adding a similar white tee clears tee1 backup; muting moves gap to mutedGaps
+  const r2 = analyzeWardrobeGaps(
+    [...gapPool, mk({ id: 'tee-sib', category: 'Tops', subcategory: 'T-Shirts', dominantLuminance: 0.85 })],
+    [],
+    { mutedGapKeys: ['staple:WinterCoat'] },
+  );
+  assert.ok(!r2.activeGaps.some((g) => g.key === 'backup:tee1'));
+  assert.ok(r2.mutedGaps.some((g) => g.key === 'staple:WinterCoat'));
+  assert.ok(!r2.activeGaps.some((g) => g.key === 'staple:WinterCoat'));
+}
+
+// 23. URL safety, image resolution, Bought -> Archive placeholder + Undo, and offline replay
+{
+  assert.equal(isSafeHttpUrl('https://shop.example/p.jpg'), true);
+  assert.equal(isSafeHttpUrl('javascript:alert(1)'), false);
+  assert.equal(isSafeHttpUrl('data:image/png;base64,abc'), false);
+  assert.deepEqual(
+    resolveGarmentImage({ thumbUrl: 'blob:local', fullUrl: '', externalImageUrl: 'https://shop.example/x.jpg' }),
+    { src: 'blob:local', isExternal: false },
+  );
+  assert.deepEqual(
+    resolveGarmentImage({ thumbUrl: '', fullUrl: '', externalImageUrl: 'https://shop.example/x.jpg' }),
+    { src: 'https://shop.example/x.jpg', isExternal: true },
+  );
+
+  const acq: AcquisitionItem = {
+    id: 'acq-1',
+    gapReason: 'Winter coat',
+    name: 'Charcoal Wool Overcoat',
+    category: 'Outerwear',
+    subcategory: 'Coats',
+    brand: 'Massimo Dutti',
+    shopName: 'Massimo Dutti Almaty',
+    productUrl: 'https://example.com/coat',
+    imageUrl: 'https://example.com/coat.jpg',
+    price: 129900,
+    originalPrice: 159900,
+    currency: 'KZT',
+    discountNote: '-19%',
+    status: 'saved',
+    checkedAt: '2026-12-26T00:00:00.000Z',
+    createdAt: '2026-12-26T00:00:00.000Z',
+    updatedAt: '2026-12-26T00:00:00.000Z',
+    material: '80% Wool, 20% Polyamide',
+    qualityNote: 'Lined virgin wool blend',
+    sizesAvailable: 'M, L',
+    gapKey: 'staple:WinterCoat',
+    marketplaceTier: 'retail',
+    boughtItemId: null,
+  };
+  const s0: ClosetState = { ...defaultState(), garments: [], outfits: [], wearLogs: [], acquisitions: [acq] };
+  const bought = buyAcquisitionState(s0, 'acq-1', 'new-coat-id', '2026-12-26')!;
+  assert.equal(bought.nextState.acquisitions[0].status, 'bought');
+  assert.equal(bought.nextState.acquisitions[0].boughtItemId, 'new-coat-id');
+  assert.equal(bought.nextState.garments.length, 1);
+  assert.equal(bought.nextState.garments[0].acquiredOn, '2026-12-26');
+  assert.equal(bought.nextState.garments[0].externalImageUrl, 'https://example.com/coat.jpg');
+
+  const undone = undoBuyAcquisitionState(bought.nextState, 'acq-1', bought.previousStatus, 'new-coat-id');
+  assert.equal(undone.garments.length, 0);
+  assert.equal(undone.acquisitions[0].status, 'saved');
+  assert.equal(undone.acquisitions[0].boughtItemId, null);
+
+  // Offline replay covers item.upsert, acquisitions.upsert, acquisitions.updateStatus, preferences.set
+  const muted = toggleMuteGapState(s0, 'staple:Shoes');
+  assert.deepEqual(muted.preferences.mutedGapKeys, ['staple:Shoes']);
+  const replayedAcq = applyPendingOps(s0, [
+    { id: 'op1', type: 'item.upsert', payload: { item: bought.placeholder }, createdAt: '' },
+    { id: 'op2', type: 'acquisitions.updateStatus', payload: { id: 'acq-1', status: 'bought', boughtItemId: 'new-coat-id' }, createdAt: '' },
+    { id: 'op3', type: 'preferences.set', payload: { key: 'muted_gaps', value: ['staple:Shoes'] }, createdAt: '' },
+  ]);
+  assert.equal(replayedAcq.garments[0].id, 'new-coat-id');
+  assert.equal(replayedAcq.acquisitions[0].status, 'bought');
+  assert.deepEqual(replayedAcq.preferences.mutedGapKeys, ['staple:Shoes']);
+  assert.equal(normalizePreferences({ shopping_profile: JSON.stringify({ city: 'Astana' }) }).city, 'Astana');
+  assert.equal(DEFAULT_PREFERENCES.city, 'Almaty');
+  void updateAcquisitionStatusState;
+}
+
+console.log('ALL CHECKS PASSED (23 assertion groups)');

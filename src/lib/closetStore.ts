@@ -3,14 +3,20 @@ import {
   createDemoSeed,
   createDemoWearLogs,
 } from '../data/demoSeed.ts';
+import { isSafeHttpUrl, normalizePreferences } from './gapEngine.ts';
 import { toLocalDateString } from './sorting.ts';
-import type {
-  ClosetState,
-  Garment,
-  Outfit,
-  PendingOperation,
-  StyleRequest,
-  WearLogEntry,
+import {
+  DEFAULT_PREFERENCES,
+  type AcquisitionItem,
+  type AcquisitionStatus,
+  type ClosetState,
+  type Garment,
+  type ManualWant,
+  type Outfit,
+  type PendingOperation,
+  type StyleRequest,
+  type WardrobePreferences,
+  type WearLogEntry,
 } from '../types/closet.ts';
 
 const STORAGE_KEY = 'pjs-closet-store-v1';
@@ -40,6 +46,8 @@ export function defaultState(): ClosetState {
     outfits: createDemoOutfits(),
     wearLogs: createDemoWearLogs(),
     styleRequests: [],
+    acquisitions: [],
+    preferences: { ...DEFAULT_PREFERENCES, mutedGapKeys: [], manualWants: [] },
     outfitTrayIds: [],
     lastSyncedAt: new Date().toISOString(),
     demoWiped: false,
@@ -96,6 +104,8 @@ export function loadClosetState(): ClosetState {
       outfits,
       wearLogs,
       styleRequests: Array.isArray(parsed.styleRequests) ? parsed.styleRequests : [],
+      acquisitions: Array.isArray(parsed.acquisitions) ? parsed.acquisitions : [],
+      preferences: normalizePreferences(parsed.preferences),
       outfitTrayIds: Array.isArray(parsed.outfitTrayIds) ? parsed.outfitTrayIds : [],
       lastSyncedAt:
         typeof parsed.lastSyncedAt === 'string'
@@ -483,6 +493,158 @@ export function upsertStyleRequestState(
   };
 }
 
+export function upsertGarmentState(state: ClosetState, garment: Garment): ClosetState {
+  const exists = state.garments.some((g) => g.id === garment.id);
+  const nextGarments = exists
+    ? state.garments.map((g) => (g.id === garment.id ? garment : g))
+    : [garment, ...state.garments];
+  return {
+    ...state,
+    garments: nextGarments,
+    lastSyncedAt: new Date().toISOString(),
+  };
+}
+
+export function deleteGarmentState(state: ClosetState, itemId: string): ClosetState {
+  return {
+    ...state,
+    garments: state.garments.filter((g) => g.id !== itemId),
+    outfitTrayIds: state.outfitTrayIds.filter((id) => id !== itemId),
+    lastSyncedAt: new Date().toISOString(),
+  };
+}
+
+export function upsertAcquisitionState(
+  state: ClosetState,
+  acquisition: AcquisitionItem,
+): ClosetState {
+  const exists = state.acquisitions.some((a) => a.id === acquisition.id);
+  const next = exists
+    ? state.acquisitions.map((a) => (a.id === acquisition.id ? acquisition : a))
+    : [acquisition, ...state.acquisitions];
+  return {
+    ...state,
+    acquisitions: next,
+    lastSyncedAt: new Date().toISOString(),
+  };
+}
+
+export function updateAcquisitionStatusState(
+  state: ClosetState,
+  id: string,
+  status: AcquisitionStatus,
+  boughtItemId?: string | null,
+): ClosetState {
+  const now = new Date().toISOString();
+  return {
+    ...state,
+    acquisitions: state.acquisitions.map((a) =>
+      a.id === id
+        ? {
+            ...a,
+            status,
+            boughtItemId: boughtItemId !== undefined ? boughtItemId : a.boughtItemId,
+            updatedAt: now,
+          }
+        : a,
+    ),
+    lastSyncedAt: now,
+  };
+}
+
+export function buyAcquisitionState(
+  state: ClosetState,
+  acqId: string,
+  boughtItemId: string = makeId(),
+  todayLocal: string = toLocalDateString(),
+): {
+  nextState: ClosetState;
+  placeholder: Garment;
+  previousStatus: AcquisitionStatus;
+} | null {
+  const acq = state.acquisitions.find((a) => a.id === acqId);
+  if (!acq) return null;
+  const previousStatus = acq.status;
+  const now = new Date().toISOString();
+  const placeholder: Garment = {
+    id: boughtItemId,
+    slug: boughtItemId,
+    name: acq.name || 'New piece',
+    description: acq.qualityNote || 'Purchased via Acquire.',
+    category: acq.category,
+    subcategory: acq.subcategory || 'Other',
+    brand: acq.brand || '',
+    size: '',
+    color: '',
+    material: acq.material || '',
+    condition: 'New',
+    seasons: ['All-Season'],
+    occasions: ['Everyday'],
+    notes: `Bought via Acquire (${acq.shopName || 'shop'}). Send real garment photos in chat to replace preview.`,
+    thumbUrl: '',
+    fullUrl: '',
+    externalImageUrl: isSafeHttpUrl(acq.imageUrl) ? acq.imageUrl.trim() : undefined,
+    dominantHex: '#8C8882',
+    dominantLuminance: 0.25,
+    pinned: false,
+    initialWears: 0,
+    acquiredOn: todayLocal,
+    deletedAt: null,
+    wearCount: 0,
+    lastWorn: null,
+    archived: false,
+    isDemo: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const withItem = upsertGarmentState(state, placeholder);
+  const nextState = updateAcquisitionStatusState(withItem, acqId, 'bought', boughtItemId);
+  return { nextState, placeholder, previousStatus };
+}
+
+export function undoBuyAcquisitionState(
+  state: ClosetState,
+  acqId: string,
+  previousStatus: AcquisitionStatus,
+  boughtItemId: string,
+): ClosetState {
+  const withoutItem = deleteGarmentState(state, boughtItemId);
+  return updateAcquisitionStatusState(withoutItem, acqId, previousStatus, null);
+}
+
+export function updatePreferencesState(
+  state: ClosetState,
+  preferences: WardrobePreferences,
+): ClosetState {
+  return {
+    ...state,
+    preferences,
+    lastSyncedAt: new Date().toISOString(),
+  };
+}
+
+export function toggleMuteGapState(state: ClosetState, gapKey: string): ClosetState {
+  const current = state.preferences.mutedGapKeys;
+  const mutedGapKeys = current.includes(gapKey)
+    ? current.filter((k) => k !== gapKey)
+    : [...current, gapKey];
+  return updatePreferencesState(state, { ...state.preferences, mutedGapKeys });
+}
+
+export function addManualWantState(state: ClosetState, want: ManualWant): ClosetState {
+  return updatePreferencesState(state, {
+    ...state.preferences,
+    manualWants: [want, ...state.preferences.manualWants],
+  });
+}
+
+export function removeManualWantState(state: ClosetState, wantId: string): ClosetState {
+  return updatePreferencesState(state, {
+    ...state.preferences,
+    manualWants: state.preferences.manualWants.filter((w) => w.id !== wantId),
+  });
+}
+
 export function reorderInSection(
   state: ClosetState,
   orderedIds: string[],
@@ -606,6 +768,41 @@ export function applyPendingOps(state: ClosetState, ops: PendingOperation[]): Cl
       }
       case 'outfit.wearUndo':
         return undoOutfitWearState(s, op.payload);
+      case 'item.upsert':
+        return upsertGarmentState(s, op.payload.item);
+      case 'acquisitions.upsert':
+        return upsertAcquisitionState(s, op.payload.acquisition);
+      case 'acquisitions.updateStatus':
+        return updateAcquisitionStatusState(
+          s,
+          op.payload.id,
+          op.payload.status,
+          op.payload.boughtItemId,
+        );
+      case 'preferences.set': {
+        const { key, value } = op.payload;
+        if (key === 'shopping_profile' && value && typeof value === 'object') {
+          return updatePreferencesState(s, normalizePreferences({
+            shopping_profile: value,
+            muted_gaps: s.preferences.mutedGapKeys,
+            manual_wants: s.preferences.manualWants,
+          }));
+        }
+        if (key === 'muted_gaps' && Array.isArray(value)) {
+          return updatePreferencesState(s, {
+            ...s.preferences,
+            mutedGapKeys: value.map((k) => String(k)),
+          });
+        }
+        if (key === 'manual_wants' && Array.isArray(value)) {
+          return updatePreferencesState(s, normalizePreferences({
+            shopping_profile: s.preferences,
+            muted_gaps: s.preferences.mutedGapKeys,
+            manual_wants: value,
+          }));
+        }
+        return s;
+      }
     }
   }, state);
 }

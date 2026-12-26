@@ -1,3 +1,5 @@
+import { useState } from 'react';
+import { resolveGarmentImage } from '../lib/gapEngine.ts';
 import { getScalePreset, type GarmentSection } from '../lib/sorting.ts';
 import type { Garment } from '../types/closet.ts';
 
@@ -22,6 +24,7 @@ export function GarmentGrid({
   onClearFilters,
   onRestoreDemo,
 }: GarmentGridProps) {
+  const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
   const totalVisible = sections.reduce((sum, s) => sum + s.items.length, 0);
 
   if (totalGarmentsInStore === 0) {
@@ -91,29 +94,42 @@ export function GarmentGrid({
           )}
 
           <div className="garment-grid">
-            {section.items.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className="garment-tile"
-                onClick={() => onSelect(item)}
-                aria-label={`${item.name} — ${item.brand}, ${item.color}`}
-              >
-                <div className="garment-stage" data-scale={getScalePreset(item)}>
-                  <img
-                    src={item.thumbUrl || undefined}
-                    alt={item.name}
-                    className="garment-img"
-                    data-high-lum={item.dominantLuminance >= 0.72 ? 'true' : undefined}
-                    loading="lazy"
-                    decoding="async"
-                  />
-                </div>
-                <span className="garment-caption" aria-hidden="true">
-                  {item.name}
-                </span>
-              </button>
-            ))}
+            {section.items.map((item) => {
+              const img = resolveGarmentImage(item);
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="garment-tile"
+                  onClick={() => onSelect(item)}
+                  aria-label={`${item.name} — ${item.brand}, ${item.color}`}
+                >
+                  <div className="garment-stage" data-scale={getScalePreset(item)}>
+                    {img.src && !failedImages[item.id] ? (
+                      <img
+                        src={img.src}
+                        alt={item.name}
+                        className="garment-img"
+                        referrerPolicy={img.isExternal ? 'no-referrer' : undefined}
+                        data-high-lum={item.dominantLuminance >= 0.72 ? 'true' : undefined}
+                        loading="lazy"
+                        decoding="async"
+                        onError={() =>
+                          setFailedImages((prev) => ({ ...prev, [item.id]: true }))
+                        }
+                      />
+                    ) : (
+                      <span className="garment-placeholder-label" aria-hidden="true">
+                        {(item.brand || item.name).slice(0, 2).toUpperCase()}
+                      </span>
+                    )}
+                  </div>
+                  <span className="garment-caption" aria-hidden="true">
+                    {item.name}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </section>
       ))}

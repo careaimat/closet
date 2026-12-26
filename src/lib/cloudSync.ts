@@ -1,10 +1,13 @@
+import { normalizePreferences } from './gapEngine.ts';
 import { getCachedImageUrl, putCachedImageBase64 } from './imageCache.ts';
 import type {
+  AcquisitionItem,
   CloudConfig,
   Garment,
   Outfit,
   PendingOperation,
   StyleRequest,
+  WardrobePreferences,
   WearLogEntry,
   WeatherSnapshot,
 } from '../types/closet.ts';
@@ -191,6 +194,8 @@ export async function fetchBootstrap(config: CloudConfig): Promise<{
   outfits: Outfit[];
   wearLogs: WearLogEntry[];
   styleRequests: StyleRequest[];
+  acquisitions: AcquisitionItem[];
+  preferences: WardrobePreferences;
   serverTime: string;
 }> {
   const data = await postAppsScript(config.apiUrl, {
@@ -211,6 +216,10 @@ export async function fetchBootstrap(config: CloudConfig): Promise<{
     styleRequests: Array.isArray(data.styleRequests)
       ? (data.styleRequests as StyleRequest[])
       : [],
+    acquisitions: Array.isArray(data.acquisitions)
+      ? (data.acquisitions as AcquisitionItem[])
+      : [],
+    preferences: normalizePreferences(data.preferences),
     serverTime:
       typeof data.serverTime === 'string' ? data.serverTime : new Date().toISOString(),
   };

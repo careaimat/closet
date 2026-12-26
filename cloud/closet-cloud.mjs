@@ -106,6 +106,7 @@ function printHelp() {
 Usage:
   node cloud/closet-cloud.mjs ping
   node cloud/closet-cloud.mjs list [--archived] [--json]
+  node cloud/closet-cloud.mjs audit [--json]
   node cloud/closet-cloud.mjs check-dup --category <cat> --subcategory <sub> --color <color> [--luminance <0..1>] [--brand <brand>] [--name <name>] [--local-demo]
   node cloud/closet-cloud.mjs add --meta-file <item.json> --thumb <thumb.webp> --full <full.webp> [--original <raw.jpg>]
   node cloud/closet-cloud.mjs update <id> --meta-file <patch.json>
@@ -114,6 +115,9 @@ Usage:
   node cloud/closet-cloud.mjs style pending
   node cloud/closet-cloud.mjs style answer <request-id> --file <outfits.json>
   node cloud/closet-cloud.mjs acquisitions list [--status suggested|saved|dismissed|bought]
+  node cloud/closet-cloud.mjs acquisitions add --file <pick-or-array.json>
+  node cloud/closet-cloud.mjs acquisitions status <id> <suggested|saved|dismissed|bought> [--bought-item-id <id>]
+  node cloud/closet-cloud.mjs acquisitions delete <id>
   node cloud/closet-cloud.mjs prefs get
   node cloud/closet-cloud.mjs prefs set <key> <value>`);
 }
@@ -173,6 +177,53 @@ async function main() {
         `${g.id} | ${g.category}/${g.subcategory} | ${g.name} | ${g.color || '-'} | L=${Number(g.dominantLuminance).toFixed(2)} | ${g.brand || '(no brand)'} | wears:${g.wearCount}`,
       );
     }
+    return;
+  }
+
+  if (cmd === 'audit') {
+    const boot = await callApi('bootstrap');
+    const items = boot.items || [];
+    const wearLogs = boot.wearLogs || [];
+    const acquisitions = boot.acquisitions || [];
+    const { analyzeWardrobeGaps, normalizePreferences } = await import('../src/lib/gapEngine.ts');
+    const preferences = normalizePreferences(boot.preferences);
+    const { activeGaps, mutedGaps, toneHints } = analyzeWardrobeGaps(items, wearLogs, {
+      mutedGapKeys: preferences.mutedGapKeys,
+    });
+    const byStatus = { suggested: [], saved: [], bought: [], dismissed: [] };
+    for (const a of acquisitions) {
+      if (byStatus[a.status]) byStatus[a.status].push(a);
+    }
+    const activeCount = items.filter((g) => !g.archived && !g.deletedAt).length;
+    const report = {
+      ok: true,
+      activeCount,
+      wearLogsCount: wearLogs.length,
+      activeGaps,
+      mutedGaps,
+      toneHints,
+      manualWants: preferences.manualWants,
+      preferences,
+      acquisitionsByStatus: byStatus,
+    };
+    if (flags.json) {
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    console.log(`PJ's Closet Audit — ${activeCount} active pieces · ${wearLogs.length} wear logs`);
+    console.log(`\nOpen Gaps (${activeGaps.length}):`);
+    for (const g of activeGaps) console.log(`  [${g.priority}] ${g.title} — ${g.reason} (${g.evidence})`);
+    if (preferences.manualWants.length) {
+      console.log(`\nLooking For (${preferences.manualWants.length}):`);
+      for (const w of preferences.manualWants) {
+        console.log(`  - ${w.text}${w.category ? ` [${w.category}]` : ''}${w.maxBudget ? ` (<= ${w.maxBudget} ${preferences.currency})` : ''}`);
+      }
+    }
+    if (toneHints.length) {
+      console.log('\nChat Tone Hints:');
+      for (const h of toneHints) console.log(`  - ${h}`);
+    }
+    console.log(`\nAcquisitions: ${byStatus.suggested.length} suggested · ${byStatus.saved.length} saved · ${byStatus.bought.length} bought · ${byStatus.dismissed.length} dismissed`);
     return;
   }
 
@@ -274,7 +325,9 @@ async function main() {
     const missingImages = [];
     for (const [i, g] of garments.entries()) {
       // Current exports add the end of the id to the name; older ones used the slug alone
+      const isExternalPlaceholder = !g.thumbFileId && !g.fullFileId && Boolean(g.externalImageUrl);
       const image = (kind) => {
+        if (isExternalPlaceholder) return undefined;
         const buf =
           getFile(`images/${g.slug}--${g.id.slice(-8)}-${kind}.webp`) ??
           getFile(`images/${g.slug}-${kind}.webp`);
@@ -303,6 +356,29 @@ async function main() {
     for (let i = 0; i < logs.length; i += 500) {
       await callApi('wear.import', { logs: logs.slice(i, i + 500) });
     }
+    const acquisitions = Array.isArray(payload.acquisitions) ? payload.acquisitions : [];
+    for (const acquisition of acquisitions) {
+      await callApi('acquisitions.upsert', { acquisition });
+    }
+    if (payload.preferences && typeof payload.preferences === 'object') {
+      const { preferencesProfilePayload } = await import('../src/lib/gapEngine.ts');
+      await callApi('preferences.set', {
+        key: 'shopping_profile',
+        value: preferencesProfilePayload(payload.preferences),
+      });
+      if (Array.isArray(payload.preferences.mutedGapKeys)) {
+        await callApi('preferences.set', {
+          key: 'muted_gaps',
+          value: payload.preferences.mutedGapKeys,
+        });
+      }
+      if (Array.isArray(payload.preferences.manualWants)) {
+        await callApi('preferences.set', {
+          key: 'manual_wants',
+          value: payload.preferences.manualWants,
+        });
+      }
+    }
 
     const after = await callApi('bootstrap');
     const has = (list, id) => (list || []).some((x) => x.id === id);
@@ -310,6 +386,7 @@ async function main() {
       ...garments.filter((g) => !has(after.items, g.id)),
       ...outfits.filter((o) => !has(after.outfits, o.id)),
       ...logs.filter((l) => !has(after.wearLogs, l.id)),
+      ...acquisitions.filter((a) => !has(after.acquisitions, a.id)),
     ].length;
     const ok = lost === 0 && missingImages.length === 0;
     console.log(
@@ -319,6 +396,7 @@ async function main() {
           itemsRestored: garments.length,
           outfitsRestored: outfits.length,
           logsRestored: logs.length,
+          acquisitionsRestored: acquisitions.length,
           recordsNotFoundAfterwards: lost,
           missingImages,
         },
@@ -394,6 +472,72 @@ async function main() {
     const res = await callApi('acquisitions.list', {
       status: flags.status ? String(flags.status) : undefined,
     });
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === 'acquisitions' && positionals[1] === 'add') {
+    if (!flags.file) throw new Error('acquisitions add requires --file <pick-or-array.json>');
+    const raw = readJsonFile(flags.file);
+    const list = Array.isArray(raw) ? raw : [raw];
+    const { isSafeHttpUrl } = await import('../src/lib/gapEngine.ts');
+    const prepared = list.map((entry) => {
+      if (entry.productUrl && !isSafeHttpUrl(entry.productUrl)) {
+        throw new Error(`Invalid productUrl for "${entry.name || 'pick'}": must start with http:// or https://`);
+      }
+      if (entry.imageUrl && !isSafeHttpUrl(entry.imageUrl)) {
+        throw new Error(`Invalid imageUrl for "${entry.name || 'pick'}": must start with http:// or https://`);
+      }
+      return {
+        id: entry.id || crypto.randomUUID(),
+        status: entry.status || 'suggested',
+        marketplaceTier: entry.marketplaceTier || 'retail',
+        ...entry,
+      };
+    });
+    for (const acquisition of prepared) {
+      await callApi('acquisitions.upsert', { acquisition });
+    }
+    const after = await callApi('acquisitions.list');
+    const storedMap = new Map((after.acquisitions || []).map((a) => [a.id, a]));
+    const missing = prepared.filter((a) => !storedMap.has(a.id)).map((a) => a.id);
+    if (missing.length > 0) {
+      throw new Error(`Acquisition(s) not found in Sheet after upload: ${missing.join(', ')}`);
+    }
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          verified: true,
+          count: prepared.length,
+          acquisitions: prepared.map((a) => storedMap.get(a.id)),
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  if (cmd === 'acquisitions' && positionals[1] === 'status') {
+    const id = positionals[2];
+    const status = positionals[3];
+    if (!id || !status) {
+      throw new Error('acquisitions status requires <id> <suggested|saved|dismissed|bought>');
+    }
+    const payload = { id, status };
+    if (flags['bought-item-id'] !== undefined) {
+      payload.boughtItemId = flags['bought-item-id'] === 'null' ? null : String(flags['bought-item-id']);
+    }
+    const res = await callApi('acquisitions.updateStatus', payload);
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === 'acquisitions' && positionals[1] === 'delete') {
+    const id = positionals[2];
+    if (!id) throw new Error('acquisitions delete requires <id>');
+    const res = await callApi('acquisitions.delete', { id });
     console.log(JSON.stringify(res, null, 2));
     return;
   }

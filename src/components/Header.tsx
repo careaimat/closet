@@ -8,6 +8,7 @@ const WORKSPACE_VIEWS: { id: WorkspaceView; label: string }[] = [
   { id: 'outfits', label: 'Outfits' },
   { id: 'style', label: 'Style me' },
   { id: 'history', label: 'History' },
+  { id: 'acquisitions', label: 'Acquire' },
 ];
 
 interface HeaderProps {

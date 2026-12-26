@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import { resolveGarmentImage } from '../lib/gapEngine.ts';
 import { sortWearLogs, wearLogDay } from '../lib/closetStore.ts';
 import { daysSinceLabel, formatShortDate, isUnwornSixMonths } from '../lib/sorting.ts';
 import type { Garment, WearLogEntry } from '../types/closet.ts';
@@ -84,9 +85,10 @@ export function WearHistoryView({
               >
                 <div className="garment-stage">
                   <img
-                    src={g.thumbUrl}
+                    src={resolveGarmentImage(g).src || undefined}
                     alt={g.name}
                     className="garment-img"
+                    referrerPolicy={resolveGarmentImage(g).isExternal ? 'no-referrer' : undefined}
                     style={{ maxHeight: '84%', maxWidth: '88%' }}
                     data-high-lum={g.dominantLuminance >= 0.72 ? 'true' : undefined}
                   />
@@ -120,9 +122,10 @@ export function WearHistoryView({
               >
                 <span className="history-row-left">
                   <img
-                    src={g.thumbUrl}
+                    src={resolveGarmentImage(g).src || undefined}
                     alt=""
                     className="history-mini-thumb"
+                    referrerPolicy={resolveGarmentImage(g).isExternal ? 'no-referrer' : undefined}
                     data-high-lum={g.dominantLuminance >= 0.72 ? 'true' : undefined}
                   />
                   <span className="history-main-text">
@@ -168,9 +171,10 @@ export function WearHistoryView({
                   <span className="history-row-left">
                     {g && (
                       <img
-                        src={g.thumbUrl}
+                        src={resolveGarmentImage(g).src || undefined}
                         alt=""
                         className="history-mini-thumb"
+                        referrerPolicy={resolveGarmentImage(g).isExternal ? 'no-referrer' : undefined}
                         data-high-lum={g.dominantLuminance >= 0.72 ? 'true' : undefined}
                       />
                     )}

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AcquireView } from './components/AcquireView.tsx';
 import { CategoryTabs } from './components/CategoryTabs.tsx';
 import { ConnectCloudModal } from './components/ConnectCloudModal.tsx';
 import { FilterBar } from './components/FilterBar.tsx';
@@ -33,7 +34,9 @@ import {
   type FlushResult,
 } from './lib/cloudSync.ts';
 import {
+  addManualWantState,
   applyPendingOps,
+  buyAcquisitionState,
   clearDeviceTraces,
   clearOutfitTrayState,
   defaultState,
@@ -43,19 +46,25 @@ import {
   logOutfitWearState,
   logWearState,
   makeId,
+  removeManualWantState,
   resetManualOrderState,
   restoreDemoState,
   saveClosetState,
   toggleArchiveState,
+  toggleMuteGapState,
   toggleOutfitTrayState,
   togglePinGarmentState,
+  undoBuyAcquisitionState,
   undoOutfitWearState,
   undoWearState,
+  updateAcquisitionStatusState,
   updateGarmentState,
+  updatePreferencesState,
   upsertOutfitState,
   upsertStyleRequestState,
   wipeDemoState,
 } from './lib/closetStore.ts';
+import { preferencesProfilePayload } from './lib/gapEngine.ts';
 import { clearImageCache } from './lib/imageCache.ts';
 import {
   filterGarments,
@@ -74,6 +83,9 @@ import {
 } from './lib/telegram.ts';
 import {
   TABS,
+  type AcquisitionItem,
+  type AcquisitionStatus,
+  type Category,
   type ClosetFilters,
   type ClosetState,
   type CloudConfig,
@@ -86,6 +98,7 @@ import {
   type TabId,
   type ToastAction,
   type ViewLayout,
+  type WardrobePreferences,
   type WeatherSnapshot,
   type WorkspaceView,
 } from './types/closet.ts';
@@ -114,7 +127,14 @@ export function App() {
     try {
       const url = new URL(window.location.href);
       const v = url.searchParams.get('view');
-      if (v === 'today' || v === 'outfits' || v === 'style' || v === 'history' || v === 'archive') {
+      if (
+        v === 'today' ||
+        v === 'outfits' ||
+        v === 'style' ||
+        v === 'history' ||
+        v === 'acquisitions' ||
+        v === 'archive'
+      ) {
         url.searchParams.delete('view');
         window.history.replaceState({}, '', url.pathname + url.search + url.hash);
         return v;
@@ -245,6 +265,8 @@ export function App() {
             outfits: data.outfits,
             wearLogs: data.wearLogs,
             styleRequests: data.styleRequests,
+            acquisitions: data.acquisitions,
+            preferences: data.preferences,
             lastSyncedAt: data.serverTime,
           };
           return applyPendingOps(snapshot, loadPendingOps());
@@ -880,6 +902,164 @@ export function App() {
     showToast({ message: 'Restored demo wardrobe & looks' });
   }, [showToast]);
 
+  const handleSetAcquisitionStatus = useCallback(
+    (item: AcquisitionItem, status: AcquisitionStatus) => {
+      triggerHaptic('light');
+      const prevStatus = item.status;
+      setState((prev) => updateAcquisitionStatusState(prev, item.id, status));
+      queueCloudOp({
+        id: makeId(),
+        type: 'acquisitions.updateStatus',
+        payload: { id: item.id, status },
+        createdAt: new Date().toISOString(),
+      });
+      if (status === 'dismissed') {
+        showToast({
+          message: `Dismissed ${item.name}`,
+          undoLabel: 'Undo',
+          onUndo: () => {
+            setState((current) => updateAcquisitionStatusState(current, item.id, prevStatus));
+            queueCloudOp({
+              id: makeId(),
+              type: 'acquisitions.updateStatus',
+              payload: { id: item.id, status: prevStatus },
+              createdAt: new Date().toISOString(),
+            });
+          },
+        });
+      } else if (status === 'saved') {
+        showToast({ message: `Saved ${item.name}` });
+      }
+    },
+    [queueCloudOp, showToast],
+  );
+
+  const handleBuyAcquisition = useCallback(
+    (item: AcquisitionItem) => {
+      triggerHaptic('medium');
+      const boughtItemId = makeId();
+      const todayLocal = toLocalDateString();
+      setState((prev) => {
+        const res = buyAcquisitionState(prev, item.id, boughtItemId, todayLocal);
+        if (!res) return prev;
+        const now = new Date().toISOString();
+        queueCloudOp({
+          id: makeId(),
+          type: 'item.upsert',
+          payload: { item: res.placeholder },
+          createdAt: now,
+        });
+        queueCloudOp({
+          id: makeId(),
+          type: 'acquisitions.updateStatus',
+          payload: { id: item.id, status: 'bought', boughtItemId },
+          createdAt: now,
+        });
+        showToast({
+          message: `Added ${item.name} to Archive`,
+          undoLabel: 'Undo',
+          onUndo: () => {
+            const undoNow = new Date().toISOString();
+            setState((current) =>
+              undoBuyAcquisitionState(current, item.id, res.previousStatus, boughtItemId),
+            );
+            queueCloudOp({
+              id: makeId(),
+              type: 'item.delete',
+              payload: { itemId: boughtItemId },
+              createdAt: undoNow,
+            });
+            queueCloudOp({
+              id: makeId(),
+              type: 'acquisitions.updateStatus',
+              payload: { id: item.id, status: res.previousStatus, boughtItemId: null },
+              createdAt: undoNow,
+            });
+          },
+        });
+        return res.nextState;
+      });
+    },
+    [queueCloudOp, showToast],
+  );
+
+  const handleToggleMuteGap = useCallback(
+    (gapKey: string) => {
+      triggerHaptic('light');
+      setState((prev) => {
+        const next = toggleMuteGapState(prev, gapKey);
+        queueCloudOp({
+          id: makeId(),
+          type: 'preferences.set',
+          payload: { key: 'muted_gaps', value: next.preferences.mutedGapKeys },
+          createdAt: new Date().toISOString(),
+        });
+        return next;
+      });
+    },
+    [queueCloudOp],
+  );
+
+  const handleAddManualWant = useCallback(
+    (want: { text: string; category?: Category | ''; maxBudget?: number | null }) => {
+      triggerHaptic('light');
+      const now = new Date().toISOString();
+      setState((prev) => {
+        const next = addManualWantState(prev, {
+          id: makeId(),
+          text: want.text,
+          category: want.category,
+          maxBudget: want.maxBudget,
+          createdAt: now,
+        });
+        queueCloudOp({
+          id: makeId(),
+          type: 'preferences.set',
+          payload: { key: 'manual_wants', value: next.preferences.manualWants },
+          createdAt: now,
+        });
+        return next;
+      });
+      showToast({ message: `Added “${want.text}” to Looking for` });
+    },
+    [queueCloudOp, showToast],
+  );
+
+  const handleRemoveManualWant = useCallback(
+    (wantId: string) => {
+      setState((prev) => {
+        const next = removeManualWantState(prev, wantId);
+        queueCloudOp({
+          id: makeId(),
+          type: 'preferences.set',
+          payload: { key: 'manual_wants', value: next.preferences.manualWants },
+          createdAt: new Date().toISOString(),
+        });
+        return next;
+      });
+    },
+    [queueCloudOp],
+  );
+
+  const handleSavePreferences = useCallback(
+    (prefs: WardrobePreferences) => {
+      setState((prev) => updatePreferencesState(prev, prefs));
+      queueCloudOp({
+        id: makeId(),
+        type: 'preferences.set',
+        payload: { key: 'shopping_profile', value: preferencesProfilePayload(prefs) },
+        createdAt: new Date().toISOString(),
+      });
+      showToast({ message: 'Shopping profile saved' });
+    },
+    [queueCloudOp, showToast],
+  );
+
+  const handleOpenArchiveItem = useCallback((itemId: string) => {
+    setActiveView('archive');
+    setSelectedId(itemId);
+  }, []);
+
   const handleConnectCloud = useCallback(
     async (apiUrl: string, passphrase: string) => {
       const cfg = await unlockWithPassphrase(apiUrl, passphrase);
@@ -1018,6 +1198,22 @@ export function App() {
           garments={state.garments}
           wearLogs={state.wearLogs}
           onInspectGarment={(item) => setSelectedId(item.id)}
+        />
+      )}
+
+      {activeView === 'acquisitions' && (
+        <AcquireView
+          garments={state.garments}
+          wearLogs={state.wearLogs}
+          acquisitions={state.acquisitions}
+          preferences={state.preferences}
+          onSetStatus={handleSetAcquisitionStatus}
+          onBuy={handleBuyAcquisition}
+          onOpenArchiveItem={handleOpenArchiveItem}
+          onToggleMuteGap={handleToggleMuteGap}
+          onAddManualWant={handleAddManualWant}
+          onRemoveManualWant={handleRemoveManualWant}
+          onSavePreferences={handleSavePreferences}
         />
       )}
 

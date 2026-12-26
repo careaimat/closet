@@ -9,6 +9,7 @@ import {
   Plus,
   X,
 } from 'lucide-react';
+import { resolveGarmentImage } from '../lib/gapEngine.ts';
 import { daysSinceLabel, formatShortDate } from '../lib/sorting.ts';
 import { bindTelegramBackButton } from '../lib/telegram.ts';
 import {
@@ -81,6 +82,7 @@ export function ItemCardModal({
 }: ItemCardModalProps) {
   const [editing, setEditing] = useState(false);
   const [justLogged, setJustLogged] = useState(false);
+  const [heroImgFailed, setHeroImgFailed] = useState(false);
   const [draft, setDraft] = useState(() => draftFrom(garment));
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   // Kept in a ref so the focus/scroll-lock effect runs once per open, not on every App render
@@ -96,6 +98,7 @@ export function ItemCardModal({
     originalRef.current = fresh;
     setEditing(false);
     setJustLogged(false);
+    setHeroImgFailed(false);
     setDraft(fresh);
   }, [garment.id]);
 
@@ -184,6 +187,12 @@ export function ItemCardModal({
     window.setTimeout(() => setJustLogged(false), 1400);
   };
 
+  const heroImg = resolveGarmentImage(
+    garment,
+    highResOverrideUrl || garment.fullUrl || garment.thumbUrl || null,
+  );
+  const isRetailerPreview = !garment.thumbFileId && Boolean(garment.externalImageUrl);
+
   return (
     <div
       className="modal-backdrop"
@@ -199,14 +208,31 @@ export function ItemCardModal({
         aria-labelledby="item-dialog-title"
       >
         <div className="item-visual-pane">
-          <img
-            key={garment.id}
-            src={highResOverrideUrl || garment.fullUrl || garment.thumbUrl}
-            alt={garment.name}
-            className="item-hero-img"
-            data-high-lum={garment.dominantLuminance >= 0.72 ? 'true' : undefined}
-            decoding="async"
-          />
+          {heroImg.src && !heroImgFailed ? (
+            <img
+              key={`${garment.id}-${heroImg.src}`}
+              src={heroImg.src}
+              alt={garment.name}
+              className="item-hero-img"
+              referrerPolicy={heroImg.isExternal ? 'no-referrer' : undefined}
+              data-high-lum={garment.dominantLuminance >= 0.72 ? 'true' : undefined}
+              decoding="async"
+              onError={() => setHeroImgFailed(true)}
+            />
+          ) : (
+            <div className="pick-fallback" style={{ height: '100%', width: '100%' }} aria-hidden="true">
+              <span className="pick-monogram">
+                {(garment.brand || garment.name).slice(0, 2).toUpperCase()}
+              </span>
+              <span className="pick-fallback-cat">{garment.subcategory || garment.category}</span>
+            </div>
+          )}
+
+          {isRetailerPreview && (
+            <p className="retailer-preview-caption">
+              Retailer preview — send real garment photos in chat to replace with a studio cutout.
+            </p>
+          )}
 
           <div className="visual-nav-controls" aria-label="Browse items">
             <button
