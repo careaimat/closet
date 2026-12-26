@@ -212,7 +212,7 @@ export function TodayView({
                   autoFocus
                   value={cityDraft}
                   onChange={(e) => setCityDraft(e.target.value)}
-                  placeholder="e.g. Almaty"
+                  placeholder="Your city"
                   className="today-city-input"
                 />
                 <button type="submit" className="editorial-link-btn">

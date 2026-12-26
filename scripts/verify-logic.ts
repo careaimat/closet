@@ -469,7 +469,7 @@ assert.deepEqual(
     category: 'Outerwear',
     subcategory: 'Coats',
     brand: 'Massimo Dutti',
-    shopName: 'Massimo Dutti Almaty',
+    shopName: 'Massimo Dutti',
     productUrl: 'https://example.com/coat',
     imageUrl: 'https://example.com/coat.jpg',
     price: 129900,
@@ -512,7 +512,7 @@ assert.deepEqual(
   assert.equal(replayedAcq.acquisitions[0].status, 'bought');
   assert.deepEqual(replayedAcq.preferences.mutedGapKeys, ['staple:Shoes']);
   assert.equal(normalizePreferences({ shopping_profile: JSON.stringify({ city: 'Astana' }) }).city, 'Astana');
-  assert.equal(DEFAULT_PREFERENCES.city, 'Almaty');
+  assert.equal(DEFAULT_PREFERENCES.city, '');
   void updateAcquisitionStatusState;
 }
 

@@ -177,7 +177,7 @@ export interface WardrobePreferences {
 }
 
 export const DEFAULT_PREFERENCES: WardrobePreferences = {
-  city: 'Almaty',
+  city: '',
   currency: 'KZT',
   sizesByCategory: {
     Outerwear: 'M–L',

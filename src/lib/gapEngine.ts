@@ -103,7 +103,7 @@ export function normalizePreferences(raw: unknown): WardrobePreferences {
   };
 
   return {
-    city: String(profile.city ?? src.city ?? DEFAULT_PREFERENCES.city).trim() || DEFAULT_PREFERENCES.city,
+    city: String(profile.city ?? src.city ?? DEFAULT_PREFERENCES.city).trim(),
     currency:
       String(profile.currency ?? src.currency ?? DEFAULT_PREFERENCES.currency).trim() ||
       DEFAULT_PREFERENCES.currency,

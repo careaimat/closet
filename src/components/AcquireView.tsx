@@ -159,7 +159,7 @@ export function AcquireView({
     e.preventDefault();
     onSavePreferences({
       ...preferences,
-      city: city.trim() || 'Almaty',
+      city: city.trim(),
       currency: currency.trim().toUpperCase() || 'KZT',
       qualityPriority: qualityPriority.trim(),
       budgetNotes: budgetNotes.trim(),
@@ -370,7 +370,7 @@ export function AcquireView({
             </p>
             <p className="empty-body">
               {statusFilter === 'suggested'
-                ? 'Ask in chat to audit your closet and hunt quality-first pieces from Almaty stores and trusted online shops.'
+                ? 'Ask in chat to audit your closet and hunt quality-first pieces from local stores and trusted online shops.'
                 : 'Items you move to this list appear here automatically.'}
             </p>
           </div>
@@ -563,7 +563,9 @@ export function AcquireView({
             Shopping profile
           </span>
           <span className="acquire-profile-summary tabular">
-            {preferences.city} · {preferences.currency} · {preferences.preferredShops.length} shops
+            {[preferences.city, preferences.currency, `${preferences.preferredShops.length} shops`]
+              .filter(Boolean)
+              .join(' · ')}
           </span>
           <ChevronDown
             size={16}
@@ -581,6 +583,7 @@ export function AcquireView({
                 <input
                   type="text"
                   className="acquire-input"
+                  placeholder="Your city"
                   value={city}
                   onChange={(e) => setCity(e.target.value)}
                 />
