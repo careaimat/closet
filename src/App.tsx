@@ -21,6 +21,7 @@ import {
   fetchHighResImage,
   fetchStyleRequestsCloud,
   flushPendingOps,
+  getCloudSessionEpoch,
   hydrateCachedThumbnails,
   hydrateThumbnails,
   loadCloudConfig,
@@ -202,14 +203,18 @@ export function App() {
 
   const syncWithCloud = useCallback(
     async (cfg: CloudConfig, mayReauth = true): Promise<void> => {
+      const epoch = getCloudSessionEpoch();
+      const stale = () => epoch !== getCloudSessionEpoch() || !loadCloudConfig();
+
       setSyncStatus('syncing');
       setSyncError(null);
 
       // Inside Telegram an expired session renews itself from initData
       const reauth = async (): Promise<boolean> => {
         const initData = getTelegramInitData();
-        if (!mayReauth || !initData) return false;
+        if (stale() || !mayReauth || !initData) return false;
         const fresh = await authenticateTelegram(cfg.apiUrl, initData);
+        if (stale()) return true;
         setCloudConfig(fresh);
         await syncWithCloud(fresh, false);
         return true;
@@ -217,11 +222,14 @@ export function App() {
 
       try {
         const result = await withSyncLock(async () => {
+          if (stale()) return null;
           const flushed = await flushPendingOps(cfg);
+          if (stale()) return null;
           return { flushed, data: flushed.unauthorized ? null : await fetchBootstrap(cfg) };
         });
+        if (!result || stale()) return;
         if (!result.data) {
-          if (!(await reauth())) reportFlush(result.flushed);
+          if (!(await reauth()) && !stale()) reportFlush(result.flushed);
           return;
         }
 
@@ -242,14 +250,18 @@ export function App() {
           return applyPendingOps(snapshot, loadPendingOps());
         });
         reportFlush({ ...result.flushed, remaining: loadPendingOps() });
-        await hydrateThumbnails(cfg, data.items, applyThumbs);
+        await hydrateThumbnails(cfg, data.items, (updates) => {
+          if (!stale()) applyThumbs(updates);
+        });
       } catch (err) {
+        if (stale()) return;
         const code = (err as Error & { code?: string })?.code;
         try {
           if (code === 'UNAUTHORIZED' && (await reauth())) return;
         } catch {
           // Fall through and show the original error
         }
+        if (stale()) return;
         setSyncError(err instanceof Error ? err.message : 'Sync failed');
         setSyncStatus(code === 'UNAUTHORIZED' || navigator.onLine ? 'error' : 'offline');
       }
@@ -264,8 +276,13 @@ export function App() {
       const tgInitData = getTelegramInitData();
 
       if (existing?.sessionToken) {
+        const epoch = getCloudSessionEpoch();
         // Cached images first, so the closet is usable before (or without) the network
-        void hydrateCachedThumbnails(stateRef.current.garments).then(applyThumbs);
+        void hydrateCachedThumbnails(stateRef.current.garments).then((updates) => {
+          if (!cancelled && epoch === getCloudSessionEpoch() && loadCloudConfig()) {
+            applyThumbs(updates);
+          }
+        });
         await syncWithCloud(existing);
         return;
       }
@@ -328,9 +345,11 @@ export function App() {
   const queueCloudOp = useCallback(
     (op: PendingOperation) => {
       if (!cloudConfig) return;
+      const epoch = getCloudSessionEpoch();
       setPendingOps(persistPendingOp(op));
       setSyncStatus('syncing');
       void withSyncLock(() => flushPendingOps(cloudConfig)).then((res) => {
+        if (epoch !== getCloudSessionEpoch() || !loadCloudConfig()) return;
         if (res.unauthorized) void syncWithCloud(cloudConfig);
         else reportFlush(res);
       });

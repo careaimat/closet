@@ -1356,7 +1356,7 @@ function handlePreferencesSet_(body) {
       const data = sheet.getRange(2, 1, lastRow - 1, 3).getValues();
       for (let i = 0; i < data.length; i++) {
         if (String(data[i][0]) === key) {
-          sheet.getRange(i + 2, 2, 1, 2).setValues([[valueStr, now]]);
+          writeRows_(sheet, SHEET_SCHEMAS.Preferences, i + 2, [[key, valueStr, now]]);
           return { ok: true, key: key, value: body.value };
         }
       }

@@ -17,6 +17,13 @@ const BATCH_SIZE = 8;
 const PARALLEL_BATCHES = 3;
 const REQUEST_TIMEOUT_MS = 60_000;
 
+let cloudSessionEpoch = 0;
+
+/** Incremented on Disconnect so in-flight syncs and image loads cannot write stale data back. */
+export function getCloudSessionEpoch(): number {
+  return cloudSessionEpoch;
+}
+
 /** Only a deployed Apps Script web app can be a closet backend. */
 export function isAppsScriptUrl(value: string): boolean {
   return /^https:\/\/script\.google\.com\/(a\/)?macros\/[\w./-]+\/exec$/.test(value.trim());
@@ -52,6 +59,7 @@ export function loadCloudConfig(): CloudConfig | null {
 export function saveCloudConfig(config: CloudConfig | null): void {
   try {
     if (!config) {
+      cloudSessionEpoch++;
       localStorage.removeItem(CLOUD_CONFIG_KEY);
     } else {
       localStorage.setItem(CLOUD_CONFIG_KEY, JSON.stringify(config));
@@ -154,11 +162,15 @@ export async function authenticateTelegram(
   apiUrl: string,
   initData: string,
 ): Promise<CloudConfig> {
+  const epoch = cloudSessionEpoch;
   const cleanUrl = apiUrl.trim();
   const data = await postAppsScript(cleanUrl, {
     action: 'auth.telegram',
     initData,
   });
+  if (epoch !== cloudSessionEpoch) {
+    throw new Error('Disconnected');
+  }
   if (!data.ok || typeof data.sessionToken !== 'string') {
     throw new Error(data.error || 'Telegram authorization failed');
   }
@@ -272,6 +284,12 @@ export async function hydrateCachedThumbnails(items: Garment[]): Promise<Record<
   return Object.fromEntries(found.filter((e): e is [string, string] => Boolean(e[1])));
 }
 
+export interface ImageLoadDeps {
+  send?: typeof postAppsScript;
+  getCached?: typeof getCachedImageUrl;
+  putCached?: typeof putCachedImageBase64;
+}
+
 /**
  * Hydrates cached IndexedDB URLs immediately, then batch-fetches any missing
  * private Drive thumbnails in small chunks so 200+ items load smoothly on phone.
@@ -280,8 +298,19 @@ export async function hydrateThumbnails(
   config: CloudConfig,
   items: Garment[],
   onBatch: (updates: Record<string, string>) => void,
+  deps: ImageLoadDeps = {},
 ): Promise<void> {
-  const cached = await hydrateCachedThumbnails(items);
+  const epoch = cloudSessionEpoch;
+  const alive = () => epoch === cloudSessionEpoch;
+  const send = deps.send ?? postAppsScript;
+  const getCached = deps.getCached ?? getCachedImageUrl;
+  const putCached = deps.putCached ?? putCachedImageBase64;
+
+  const found = await Promise.all(
+    items.map(async (g) => [g.id, await getCached(g.thumbFileId ?? '')] as const),
+  );
+  if (!alive()) return;
+  const cached = Object.fromEntries(found.filter((e): e is [string, string] => Boolean(e[1])));
   if (Object.keys(cached).length > 0) onBatch(cached);
 
   const missing = items.flatMap((g) =>
@@ -293,28 +322,31 @@ export async function hydrateThumbnails(
   }
 
   const loadChunk = async (chunk: typeof missing) => {
-    const data = await postAppsScript(config.apiUrl, {
+    if (!alive()) return;
+    const data = await send(config.apiUrl, {
       action: 'image.batch',
       sessionToken: config.sessionToken,
       fileIds: chunk.map((c) => c.fileId),
     });
-    if (!data.ok || !data.images || typeof data.images !== 'object') return;
+    if (!alive() || !data.ok || !data.images || typeof data.images !== 'object') return;
     const images = data.images as Record<string, { mimeType?: string; base64?: string }>;
     const updates: Record<string, string> = {};
     for (const entry of chunk) {
+      if (!alive()) return;
       const img = images[entry.fileId];
       if (!img?.base64) continue;
-      updates[entry.itemId] = await putCachedImageBase64(
+      updates[entry.itemId] = await putCached(
         entry.fileId,
         img.base64,
         img.mimeType || 'image/webp',
       );
     }
-    if (Object.keys(updates).length > 0) onBatch(updates);
+    if (alive() && Object.keys(updates).length > 0) onBatch(updates);
   };
 
   const worker = async () => {
     for (let chunk = chunks.shift(); chunk; chunk = chunks.shift()) {
+      if (!alive()) return;
       // One bad batch leaves a few placeholders; it must not stop the rest
       await loadChunk(chunk).catch(() => undefined);
     }
@@ -325,20 +357,28 @@ export async function hydrateThumbnails(
 export async function fetchHighResImage(
   config: CloudConfig,
   fileId: string,
+  deps: ImageLoadDeps = {},
 ): Promise<string | null> {
   if (!fileId) return null;
-  const cached = await getCachedImageUrl(fileId);
+  const epoch = cloudSessionEpoch;
+  const alive = () => epoch === cloudSessionEpoch;
+  const send = deps.send ?? postAppsScript;
+  const getCached = deps.getCached ?? getCachedImageUrl;
+  const putCached = deps.putCached ?? putCachedImageBase64;
+
+  const cached = await getCached(fileId);
+  if (!alive()) return null;
   if (cached) return cached;
 
-  const data = await postAppsScript(config.apiUrl, {
+  const data = await send(config.apiUrl, {
     action: 'image.get',
     sessionToken: config.sessionToken,
     fileId,
   });
-  if (!data.ok || !data.image || typeof data.image !== 'object') return null;
+  if (!alive() || !data.ok || !data.image || typeof data.image !== 'object') return null;
   const img = data.image as { mimeType?: string; base64?: string };
   if (!img.base64) return null;
-  return putCachedImageBase64(fileId, img.base64, img.mimeType || 'image/webp');
+  return putCached(fileId, img.base64, img.mimeType || 'image/webp');
 }
 
 /* ─────────────────────────── Idempotent Pending Queue ─────────────────────────── */
@@ -418,7 +458,11 @@ export async function flushPendingOps(
   config: CloudConfig,
   send: typeof postAppsScript = postAppsScript,
 ): Promise<FlushResult> {
+  const epoch = cloudSessionEpoch;
   for (;;) {
+    if (epoch !== cloudSessionEpoch) {
+      return { remaining: [], unauthorized: false, rejected: null };
+    }
     // Re-read each time: more writes may have been queued while the last one was in flight
     const op = loadPendingOps()[0];
     if (!op) return { remaining: [], unauthorized: false, rejected: null };
@@ -430,6 +474,9 @@ export async function flushPendingOps(
         sessionToken: config.sessionToken,
         ...op.payload,
       });
+      if (epoch !== cloudSessionEpoch) {
+        return { remaining: [], unauthorized: false, rejected: null };
+      }
       if (res.ok) {
         savePendingOps(loadPendingOps().filter((o) => o.id !== op.id));
         continue;
@@ -437,6 +484,9 @@ export async function flushPendingOps(
       unauthorized = res.code === 'UNAUTHORIZED';
       rejected = unauthorized ? null : res.error || 'The server refused a change';
     } catch {
+      if (epoch !== cloudSessionEpoch) {
+        return { remaining: [], unauthorized: false, rejected: null };
+      }
       // Unreachable: keep everything queued for the next attempt
     }
     return { remaining: loadPendingOps(), unauthorized, rejected };
